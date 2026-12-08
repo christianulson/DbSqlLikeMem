@@ -50,24 +50,18 @@ jobs:
         continue-on-error: true
         run: python scripts/check_nuget_package_metadata.py --artifacts-dir ./artifacts
 
-      - name: Validate NuGet API key (NUGET_API_KEY)
-        shell: bash
-        env:
-          NUGET_API_KEY: ${{ secrets.NUGET_API_KEY }}
-          PUBLISH_ENVIRONMENT: ${{ vars.NUGET_PUBLISH_ENVIRONMENT || 'nuget-publish' }}
-        run: |
-          if [ -z "$NUGET_API_KEY" ]; then
-            echo "::error::NUGET_API_KEY is empty or unavailable in Environment '$PUBLISH_ENVIRONMENT'."
-            echo "::error::Confirm the workflow run is using Environment '$PUBLISH_ENVIRONMENT' and that its protection rules allow this run."
-            exit 1
-          fi
-
-          echo "NUGET_API_KEY is configured."
+            # Get a short-lived NuGet API key
+      - name: NuGet login (OIDC → temp API key)
+        uses: NuGet/login@v1
+        id: login
+        with:
+          user: ${{ secrets.NUGET_USER }}
+    
 
       - name: Publish to NuGet.org
         shell: bash
         env:
-          NUGET_API_KEY: ${{ secrets.NUGET_API_KEY }}
+          NUGET_API_KEY: ${{ steps.login.outputs.NUGET_API_KEY }}
         run: |
           shopt -s nullglob
           packages=(./artifacts/*.nupkg)
@@ -107,7 +101,7 @@ jobs:
       - name: Publish symbols to NuGet.org
         shell: bash
         env:
-          NUGET_API_KEY: ${{ secrets.NUGET_API_KEY }}
+          NUGET_API_KEY: ${{ steps.login.outputs.NUGET_API_KEY }}
         run: |
           shopt -s nullglob
           symbols=(./artifacts/*.snupkg)
