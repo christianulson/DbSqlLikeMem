@@ -1398,6 +1398,7 @@ internal static class DbInsertStrategy
                 => value switch
                 {
                     DateTime dt => dt,
+                    DateTimeOffset dto => dto.DateTime,
                     TimeSpan ts => DateTime.Today.Add(ts),
                     string s => DateTime.Parse(s, CultureInfo.InvariantCulture),
                     _ => Convert.ToDateTime(value, CultureInfo.InvariantCulture)

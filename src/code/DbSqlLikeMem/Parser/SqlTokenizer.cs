@@ -40,7 +40,8 @@ internal sealed class SqlTokenizer
 
             if (ch == '\\' && _dialect.IsStringQuote(Peek(1)))
             {
-                Read(); // skip escape char before string literal
+                Read(); // consume escape char before string literal
+                tokens.Add(ReadString(escapedOpeningQuote: true));
                 continue;
             }
 
@@ -57,10 +58,20 @@ internal sealed class SqlTokenizer
                 Read();
                 var identStart = _pos;
                 while (!Eof && IsIdentChar(Peek())) Read();
-                if (identStart < _pos && !Eof && _dialect.IsStringQuote(Peek()))
+                if (identStart < _pos && !Eof)
                 {
-                    tokens.Add(ReadString());
-                    continue;
+                    if (_dialect.IsStringQuote(Peek()))
+                    {
+                        tokens.Add(ReadString());
+                        continue;
+                    }
+
+                    if (Peek() == '\\' && _dialect.IsStringQuote(Peek(1)))
+                    {
+                        Read(); // consume escape char before string literal
+                        tokens.Add(ReadString(escapedOpeningQuote: true));
+                        continue;
+                    }
                 }
                 _pos = savePos;
             }
@@ -185,7 +196,7 @@ internal sealed class SqlTokenizer
         return true;
     }
 
-    private SqlToken ReadString()
+    private SqlToken ReadString(bool escapedOpeningQuote = false)
     {
         // IMPORTANT: Token.Text for strings must be the logical value WITHOUT quotes.
         // Quotes are syntax and must not leak into LiteralExpr.Value.
@@ -203,6 +214,15 @@ internal sealed class SqlTokenizer
                 // Backslash escapes the next char (including quotes and backslashes).
                 if (Eof)
                     throw new InvalidOperationException($"String não fechada. pos={startPos}");
+
+                // Some MySQL metadata sources serialize the whole string literal with escaped
+                // delimiters (for example _cp850\'$[*].name\'). In that form the escaped quote
+                // closes the literal instead of being appended as content.
+                if (escapedOpeningQuote && Peek() == quote)
+                {
+                    Read(); // consume escaped closing quote
+                    return new SqlToken(SqlTokenKind.String, sb.ToString(), startPos);
+                }
 
                 sb.Append(Read());
                 continue;

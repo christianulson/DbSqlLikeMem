@@ -565,10 +565,11 @@ internal abstract partial class AstQueryExecutorBase
         if (src.Physical is null)
             return false;
 
+        var where = q.Where!;
         var parameterState = _context.SnapshotPositionalParameterState();
         try
         {
-            if (!PartitionHelper.TryCollectColumnEqualities(q.Where, src, out var equalities))
+            if (!PartitionHelper.TryCollectColumnEqualities(where, src, out var equalities))
                 return false;
 
             for (var i = 0; i < pkIndexes.Length; i++)
@@ -578,82 +579,90 @@ internal abstract partial class AstQueryExecutorBase
                     return false;
             }
 
-            object?[] pkValues;
+            int rowIdx;
             switch (pkIndexes.Length)
             {
                 case 1:
                 {
                     var colName = tableMock.GetColumnByIndex(pkIndexes[0]).Name.NormalizeName();
-                    if (!tableMock.TryFindRowByPkValues(equalities[colName], out var rowIdx))
+                    if (!tableMock.TryFindRowByPkValues(equalities[colName], out rowIdx))
                     {
                         result = new TableResultMock();
                         return true;
                     }
-                    var fieldRows = src.RowsByIndexes(rowIdx);
-                    var evalRows = new List<EvalRow>(1);
-                    foreach (var fields in fieldRows)
-                        evalRows.Add(AstQueryRowSourceHelper.CreateSourceEvalRow(src, fields));
-                    result = ProjectRows(q, evalRows, ctes);
-                    RecordFastPathMetrics(tableMock, q.Table);
-                    return true;
+                    break;
                 }
                 case 2:
                 {
                     var colName0 = tableMock.GetColumnByIndex(pkIndexes[0]).Name.NormalizeName();
                     var colName1 = tableMock.GetColumnByIndex(pkIndexes[1]).Name.NormalizeName();
-                    if (!tableMock.TryFindRowByPkValues(equalities[colName0], equalities[colName1], out var rowIdx))
+                    if (!tableMock.TryFindRowByPkValues(equalities[colName0], equalities[colName1], out rowIdx))
                     {
                         result = new TableResultMock();
                         return true;
                     }
-                    var fieldRows2 = src.RowsByIndexes(rowIdx);
-                    var evalRows2 = new List<EvalRow>(1);
-                    foreach (var fields in fieldRows2)
-                        evalRows2.Add(AstQueryRowSourceHelper.CreateSourceEvalRow(src, fields));
-                    result = ProjectRows(q, evalRows2, ctes);
-                    RecordFastPathMetrics(tableMock, q.Table);
-                    return true;
+                    break;
                 }
                 case 3:
                 {
                     var colName0 = tableMock.GetColumnByIndex(pkIndexes[0]).Name.NormalizeName();
                     var colName1 = tableMock.GetColumnByIndex(pkIndexes[1]).Name.NormalizeName();
                     var colName2 = tableMock.GetColumnByIndex(pkIndexes[2]).Name.NormalizeName();
-                    if (!tableMock.TryFindRowByPkValues(equalities[colName0], equalities[colName1], equalities[colName2], out var rowIdx))
+                    if (!tableMock.TryFindRowByPkValues(equalities[colName0], equalities[colName1], equalities[colName2], out rowIdx))
                     {
                         result = new TableResultMock();
                         return true;
                     }
-                    var fieldRows3 = src.RowsByIndexes(rowIdx);
-                    var evalRows3 = new List<EvalRow>(1);
-                    foreach (var fields in fieldRows3)
-                        evalRows3.Add(AstQueryRowSourceHelper.CreateSourceEvalRow(src, fields));
-                    result = ProjectRows(q, evalRows3, ctes);
-                    RecordFastPathMetrics(tableMock, q.Table);
-                    return true;
+                    break;
                 }
                 default:
                 {
-                    pkValues = new object?[pkIndexes.Length];
+                    var pkValues = new object?[pkIndexes.Length];
                     for (var i = 0; i < pkIndexes.Length; i++)
                     {
                         var colName = tableMock.GetColumnByIndex(pkIndexes[i]).Name.NormalizeName();
                         pkValues[i] = equalities[colName];
                     }
-                    if (!tableMock.TryFindRowByPkValues(pkValues, out var rowIdx))
+                    if (!tableMock.TryFindRowByPkValues(pkValues, out rowIdx))
                     {
                         result = new TableResultMock();
                         return true;
                     }
-                    var fieldRowsN = src.RowsByIndexes(rowIdx);
-                    var evalRowsN = new List<EvalRow>(1);
-                    foreach (var fields in fieldRowsN)
-                        evalRowsN.Add(AstQueryRowSourceHelper.CreateSourceEvalRow(src, fields));
-                    result = ProjectRows(q, evalRowsN, ctes);
-                    RecordFastPathMetrics(tableMock, q.Table);
-                    return true;
+                    break;
                 }
             }
+
+            // The PK lookup only satisfies the equality keys, so the remaining predicates
+            // in the WHERE clause must still be evaluated before projecting the row.
+            _context.RestorePositionalParameterState(parameterState);
+
+            var fieldRows = src.RowsByIndexes(rowIdx);
+            var evalRows = new List<EvalRow>(1);
+            foreach (var fields in fieldRows)
+                evalRows.Add(AstQueryRowSourceHelper.CreateSourceEvalRow(src, fields));
+
+            var compiledPredicate = CompilePredicate(where);
+            var filteredRows = new List<EvalRow>(evalRows.Count);
+            foreach (var evalRow in evalRows)
+            {
+                var matches = compiledPredicate is not null
+                    ? compiledPredicate(evalRow)
+                    : Eval(where, evalRow, group: null, ctes).ToBool();
+
+                if (matches)
+                {
+                    filteredRows.Add(evalRow);
+                    continue;
+                }
+
+                OrdinalPool.Return(evalRow.OrdinalValues);
+            }
+
+            result = filteredRows.Count == 0
+                ? new TableResultMock()
+                : ProjectRows(q, filteredRows, ctes);
+            RecordFastPathMetrics(tableMock, q.Table);
+            return true;
         }
         finally
         {

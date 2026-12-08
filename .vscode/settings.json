@@ -1,0 +1,12 @@
+{
+  "python.analysis.exclude": [
+    "**/bin",
+    "**/obj",
+    "**/node_modules",
+    ".dotnet-home",
+    "docs",
+    "obsidian",
+    "src",
+    "templates"
+  ]
+}

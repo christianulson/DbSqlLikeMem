@@ -131,6 +131,9 @@ internal sealed class AstQueryIndexHelper(
             if (hintPlan is not null && !hintPlan.AllowedIndexNames.Contains(ix.Name.NormalizeName()))
                 continue;
 
+            if (equalsByColumn.Count != keyColCount)
+                continue;
+
             var coversAll = true;
             for (var i = 0; i < keyColCount; i++)
             {
@@ -364,7 +367,7 @@ internal sealed class AstQueryIndexHelper(
             return false;
 
         var pkIndexes = tableMock.PkIndexArray;
-        if (pkIndexes.Length == 0)
+        if (pkIndexes.Length == 0 || equalsByColumn.Count != pkIndexes.Length)
             return false;
 
         bool TryGetPkValue(int pkIdx, out object? value)

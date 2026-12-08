@@ -1169,14 +1169,20 @@ public abstract class TableMock
         if (span.StartsWith("WHERE ", StringComparison.OrdinalIgnoreCase))
             span = span[6..].TrimStart();
 
+        if (ContainsTopLevelWord(span, SqlConst.OR))
+        {
+            list.Add((string.Empty, SqlConst.OR, span.ToString()));
+            return list;
+        }
+
         var partStart = 0;
         while (partStart < span.Length)
         {
-            var andIndex = IndexOfAndSeparator(span, partStart);
+            var andIndex = IndexOfTopLevelWord(span, SqlConst.AND, partStart);
             var partEnd = andIndex >= 0 ? andIndex : span.Length;
             var part = span[partStart..partEnd].Trim();
-            if (part.Length > 0 && TryParseSimpleWherePart(part, out var condition))
-                list.Add(condition);
+            if (part.Length > 0)
+                AddParsedWherePart(list, part);
 
             if (andIndex < 0)
                 break;
@@ -1189,13 +1195,50 @@ public abstract class TableMock
         return list;
     }
 
-    private static int IndexOfAndSeparator(ReadOnlySpan<char> span, int start)
+    private static void AddParsedWherePart(
+        List<(string C, string Op, string V)> list,
+        ReadOnlySpan<char> part)
+    {
+        if (TryStripOuterParentheses(part, out var inner))
+        {
+            if (ContainsTopLevelWord(inner, SqlConst.OR))
+            {
+                list.Add((string.Empty, SqlConst.OR, inner.ToString()));
+                return;
+            }
+
+            if (ContainsTopLevelWord(inner, SqlConst.AND))
+            {
+                list.AddRange(ParseWhereSimple(inner.ToString()));
+                return;
+            }
+
+            if (TryParseSimpleWherePart(inner, out var innerCondition))
+            {
+                list.Add(innerCondition);
+                return;
+            }
+
+            list.Add((string.Empty, SqlConst.OR, inner.ToString()));
+            return;
+        }
+
+        if (TryParseSimpleWherePart(part, out var condition))
+            list.Add(condition);
+    }
+
+    private static bool ContainsTopLevelWord(ReadOnlySpan<char> span, string word)
+        => IndexOfTopLevelWord(span, word, 0) >= 0;
+
+    private static int IndexOfTopLevelWord(ReadOnlySpan<char> span, string word, int start)
     {
         var parenDepth = 0;
         var inSingleQuote = false;
         var inDoubleQuote = false;
+        var identifierQuote = '\0';
+        var inBracketIdentifier = false;
 
-        for (var i = start + 1; i + 2 < span.Length; i++)
+        for (var i = start; i < span.Length; i++)
         {
             var ch = span[i];
 
@@ -1218,7 +1261,39 @@ public abstract class TableMock
             if (inDoubleQuote)
             {
                 if (ch == '"')
+                {
+                    if (i + 1 < span.Length && span[i + 1] == '"')
+                    {
+                        i++;
+                        continue;
+                    }
+
                     inDoubleQuote = false;
+                }
+
+                continue;
+            }
+
+            if (identifierQuote != '\0')
+            {
+                if (ch == identifierQuote)
+                {
+                    if (i + 1 < span.Length && span[i + 1] == identifierQuote)
+                    {
+                        i++;
+                        continue;
+                    }
+
+                    identifierQuote = '\0';
+                }
+
+                continue;
+            }
+
+            if (inBracketIdentifier)
+            {
+                if (ch == ']')
+                    inBracketIdentifier = false;
 
                 continue;
             }
@@ -1231,6 +1306,12 @@ public abstract class TableMock
                 case '"':
                     inDoubleQuote = true;
                     continue;
+                case '`':
+                    identifierQuote = '`';
+                    continue;
+                case '[':
+                    inBracketIdentifier = true;
+                    continue;
                 case '(':
                     parenDepth++;
                     continue;
@@ -1240,17 +1321,17 @@ public abstract class TableMock
                     continue;
             }
 
-            if (parenDepth > 0)
+            if (parenDepth > 0 || i + word.Length > span.Length)
                 continue;
 
-            if (!IsAndToken(span, i))
+            if (!span.Slice(i, word.Length).Equals(word, StringComparison.OrdinalIgnoreCase))
                 continue;
 
-            if (i == 0 || !char.IsWhiteSpace(span[i - 1]))
+            var afterToken = i + word.Length;
+            if (i > 0 && IsSqlWordChar(span[i - 1]))
                 continue;
 
-            var afterToken = i + 3;
-            if (afterToken >= span.Length || !char.IsWhiteSpace(span[afterToken]))
+            if (afterToken < span.Length && IsSqlWordChar(span[afterToken]))
                 continue;
 
             return i;
@@ -1259,10 +1340,198 @@ public abstract class TableMock
         return -1;
     }
 
-    private static bool IsAndToken(ReadOnlySpan<char> span, int index)
-        => (span[index] == 'A' || span[index] == 'a')
-            && (span[index + 1] == 'N' || span[index + 1] == 'n')
-            && (span[index + 2] == 'D' || span[index + 2] == 'd');
+    private static bool IsSqlWordChar(char ch)
+        => char.IsLetterOrDigit(ch) || ch == '_' || ch == '$';
+
+    private static bool TryStripOuterParentheses(ReadOnlySpan<char> span, out ReadOnlySpan<char> inner)
+    {
+        inner = default;
+        span = span.Trim();
+        if (span.Length < 2 || span[0] != '(' || span[^1] != ')')
+            return false;
+
+        var closeIndex = FindMatchingCloseParenthesis(span);
+        if (closeIndex != span.Length - 1)
+            return false;
+
+        inner = span[1..^1].Trim();
+        return inner.Length > 0;
+    }
+
+    private static int FindMatchingCloseParenthesis(ReadOnlySpan<char> span)
+    {
+        var depth = 0;
+        var inSingleQuote = false;
+        var inDoubleQuote = false;
+        var identifierQuote = '\0';
+        var inBracketIdentifier = false;
+
+        for (var i = 0; i < span.Length; i++)
+        {
+            var ch = span[i];
+
+            if (inSingleQuote)
+            {
+                if (ch == '\'')
+                {
+                    if (i + 1 < span.Length && span[i + 1] == '\'')
+                    {
+                        i++;
+                        continue;
+                    }
+
+                    inSingleQuote = false;
+                }
+
+                continue;
+            }
+
+            if (inDoubleQuote)
+            {
+                if (ch == '"')
+                {
+                    if (i + 1 < span.Length && span[i + 1] == '"')
+                    {
+                        i++;
+                        continue;
+                    }
+
+                    inDoubleQuote = false;
+                }
+
+                continue;
+            }
+
+            if (identifierQuote != '\0')
+            {
+                if (ch == identifierQuote)
+                {
+                    if (i + 1 < span.Length && span[i + 1] == identifierQuote)
+                    {
+                        i++;
+                        continue;
+                    }
+
+                    identifierQuote = '\0';
+                }
+
+                continue;
+            }
+
+            if (inBracketIdentifier)
+            {
+                if (ch == ']')
+                    inBracketIdentifier = false;
+
+                continue;
+            }
+
+            switch (ch)
+            {
+                case '\'':
+                    inSingleQuote = true;
+                    break;
+                case '"':
+                    inDoubleQuote = true;
+                    break;
+                case '`':
+                    identifierQuote = '`';
+                    break;
+                case '[':
+                    inBracketIdentifier = true;
+                    break;
+                case '(':
+                    depth++;
+                    break;
+                case ')':
+                    depth--;
+                    if (depth == 0)
+                        return i;
+
+                    if (depth < 0)
+                        return -1;
+                    break;
+            }
+        }
+
+        return -1;
+    }
+
+    private static bool IsOrGroupCondition((string C, string Op, string V) condition)
+        => condition.Op.Equals(SqlConst.OR, StringComparison.OrdinalIgnoreCase)
+            && string.IsNullOrEmpty(condition.C);
+
+    private static List<string> SplitTopLevelBooleanParts(string text, string word)
+    {
+        var parts = new List<string>(2);
+        var span = text.AsSpan();
+        var start = 0;
+
+        while (start < span.Length)
+        {
+            var index = IndexOfTopLevelWord(span, word, start);
+            if (index < 0)
+            {
+                var tail = span[start..].Trim();
+                if (tail.Length > 0)
+                    parts.Add(tail.ToString());
+
+                break;
+            }
+
+            var part = span[start..index].Trim();
+            if (part.Length > 0)
+                parts.Add(part.ToString());
+
+            start = index + word.Length;
+        }
+
+        return parts;
+    }
+
+    private static bool MatchesConditionGroup(
+        ITableMock table,
+        QueryExecutionContext? context,
+        DbParameterCollection? pars,
+        string expression,
+        IReadOnlyDictionary<int, object?> row)
+    {
+        var trimmed = expression.Trim();
+        if (trimmed.Length == 0)
+            return false;
+
+        var orParts = SplitTopLevelBooleanParts(trimmed, SqlConst.OR);
+        if (orParts.Count > 1)
+        {
+            foreach (var part in orParts)
+            {
+                if (MatchesConditionGroup(table, context, pars, part, row))
+                    return true;
+            }
+
+            return false;
+        }
+
+        var andParts = SplitTopLevelBooleanParts(trimmed, SqlConst.AND);
+        if (andParts.Count > 1)
+        {
+            foreach (var part in andParts)
+            {
+                if (!MatchesConditionGroup(table, context, pars, part, row))
+                    return false;
+            }
+
+            return true;
+        }
+
+        if (TryStripOuterParentheses(trimmed.AsSpan(), out var inner))
+            return MatchesConditionGroup(table, context, pars, inner.ToString(), row);
+
+        if (!TryParseSimpleWherePart(trimmed.AsSpan(), out var condition))
+            return false;
+
+        return MatchesSingleCondition(table, context, pars, condition, row);
+    }
 
     private static bool TryParseSimpleWherePart(
         ReadOnlySpan<char> part,
@@ -1751,42 +2020,51 @@ public abstract class TableMock
     {
         foreach (var cond in conditions)
         {
-            var info = table.GetColumn(cond.C);
-            var actual = info.GetGenValue != null ? info.GetGenValue(row, table) : row[info.Index];
-
-            if (cond.Op.Equals(SqlConst.IN, StringComparison.OrdinalIgnoreCase))
+            if (IsOrGroupCondition(cond))
             {
-                var rhs = cond.V.Trim();
-
-                var candidates = rhs.StartsWith('(')
-                    && rhs.EndsWith(')')
-                    ? GetCandidatesFromSub(table, pars, cond, info, rhs)
-                    : GetCanditateFromTable(table, pars, cond, info, rhs);
-
-                var matched = false;
-                foreach (var cand in candidates)
-                {
-                    if (ValuesEqual(actual, cand))
-                    {
-                        matched = true;
-                        break;
-                    }
-                }
-
-                if (!matched)
+                if (!MatchesConditionGroup(table, context, pars, cond.V, row))
                     return false;
 
                 continue;
             }
 
-            if (!TryMatchComparison(table, context, pars, cond, info, actual, out var value)
-                || !value)
-            {
+            if (!MatchesSingleCondition(table, context, pars, cond, row))
                 return false;
-            }
         }
 
         return true;
+    }
+
+    private static bool MatchesSingleCondition(
+        ITableMock table,
+        QueryExecutionContext? context,
+        DbParameterCollection? pars,
+        (string C, string Op, string V) cond,
+        IReadOnlyDictionary<int, object?> row)
+    {
+        var info = table.GetColumn(cond.C);
+        var actual = info.GetGenValue != null ? info.GetGenValue(row, table) : row[info.Index];
+
+        if (cond.Op.Equals(SqlConst.IN, StringComparison.OrdinalIgnoreCase))
+        {
+            var rhs = cond.V.Trim();
+
+            var candidates = rhs.StartsWith('(')
+                && rhs.EndsWith(')')
+                ? GetCandidatesFromSub(table, pars, cond, info, rhs)
+                : GetCanditateFromTable(table, pars, cond, info, rhs);
+
+            foreach (var cand in candidates)
+            {
+                if (ValuesEqual(actual, cand))
+                    return true;
+            }
+
+            return false;
+        }
+
+        return TryMatchComparison(table, context, pars, cond, info, actual, out var value)
+            && value;
     }
 
     private static bool TryMatchComparison(
@@ -1855,84 +2133,19 @@ public abstract class TableMock
     {
         foreach (var cond in conditions)
         {
-            var info = table.GetColumn(cond.C);
-            var actual = info.GetGenValue != null ? info.GetGenValue(row, table) : row[info.Index];
-
-            if (cond.Op.Equals(SqlConst.IN, StringComparison.OrdinalIgnoreCase))
+            if (IsOrGroupCondition(cond))
             {
-                var rhs = cond.V.Trim();
-
-                var candidates = rhs.StartsWith('(')
-                    && rhs.EndsWith(')')
-                    ? GetCandidatesFromSub(table, pars, cond, info, rhs)
-                    : GetCanditateFromTable(table, pars, cond, info, rhs);
-
-                var matched = false;
-                foreach (var cand in candidates)
-                {
-                    if (ValuesEqual(actual, cand))
-                    {
-                        matched = true;
-                        break;
-                    }
-                }
-
-                if (!matched)
+                if (!MatchesConditionGroup(table, context: null, pars, cond.V, row))
                     return false;
 
                 continue;
             }
 
-            if (!TryMatchComparison(table, pars, cond, info, actual, out var value)
-                || !value)
-            {
+            if (!MatchesSingleCondition(table, context: null, pars, cond, row))
                 return false;
-            }
         }
 
         return true;
-    }
-
-    private static bool TryMatchComparison(
-        ITableMock table,
-        DbParameterCollection? pars,
-        (string C, string Op, string V) cond,
-        ColumnDef info, object? actual,
-        out bool value)
-    {
-        value = default;
-
-        switch (cond.Op)
-        {
-            case "=":
-            case "<>":
-            case "!=":
-            case "<":
-            case "<=":
-            case ">":
-            case ">=":
-                table.CurrentColumn = cond.C;
-                var exp = table.Resolve(cond.V, info.DbType, info.Nullable, pars, table.Columns);
-                table.CurrentColumn = null;
-                exp = exp is DBNull ? null : exp;
-
-                if (cond.Op == "=")
-                {
-                    value = ValuesEqual(actual, exp);
-                    return true;
-                }
-
-                if (cond.Op is "<>" or "!=")
-                {
-                    value = !ValuesEqual(actual, exp);
-                    return true;
-                }
-
-                value = CompareSimple(actual, exp, cond.Op);
-                return true;
-            default:
-                return false;
-        }
     }
 
     private static bool CompareSimple(object? actual, object? expected, string op)
