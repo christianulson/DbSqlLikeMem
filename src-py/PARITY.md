@@ -135,15 +135,15 @@ dados, nao a de frameworks especificos do ecossistema .NET.
 - `src-py/code/tests/test_engine_fidelity.py`: 71 cenarios por categoria C#.
 - `test_engine_provider_matrix.py`: 3 casos que executam o nucleo escalar,
   agregados e sequencias sob os 9 providers.
-- `test_engine_parser_features.py`: 23 cenarios de sintaxe/dialeto portados dos
+- `test_engine_parser_features.py`: 24 cenarios de sintaxe/dialeto portados dos
   testes C# (`TOP`, `FIRST`, `ROWS`, pseudo-tabelas, `INSERT/REPLACE ... SET`,
   upsert, `RETURNING`, `MERGE`, CTE recursiva, `MATERIALIZED`, ownership de
   sequence, `ALTER TABLE` invalido, indices/MERGE invalidos, `CREATE PROCEDURE
   ... CALL` com parametros IN/OUT e corpo procedural, `ALTER`/`CREATE OR ALTER`/
   `RECREATE`/`DROP PROCEDURE`, DDL de triggers com `ALTER`/`CREATE OR ALTER`/
   `RECREATE`/`DROP`, `EXECUTE BLOCK` com parametros default/`?`, `RETURNS` e
-  `rowcount` de DML interno, gating de feature por versao simulada e rejeicao
-  por dialeto).
+  `rowcount` de DML interno, procedures `RETURNS` com `SELECT INTO` e
+  `FOR SELECT`, gating de feature por versao simulada e rejeicao por dialeto).
 - `test_engine_core_features.py`: 12 cenarios de constraints, joins, grouping,
   `ROLLUP`/`GROUPING SETS`, set operations, subqueries, window frames, views,
   DDL, identity/defaults, `NULLS FIRST/LAST`, `COUNT(DISTINCT)`, agregados
@@ -199,7 +199,7 @@ dados, nao a de frameworks especificos do ecossistema .NET.
 - `test_engine_stub_contracts.py`: 150 verificacoes comportamentais dos 99
   stubs `NULL` documentados, cobrindo todos os providers que registram cada
   funcao (`EXTRACTVALUE` e `UPDATEXML` com aridade correta).
-- Suite do motor: 228 casos. Suite completa de `code/tests`: 319 casos.
+- Suite do motor: 229 casos. Suite completa de `code/tests`: 320 casos.
 - Extensoes (Explorer/metadata bridge): 22 casos. Benchmark: 1 caso.
 - `tools/test_inventory.py`: inventario de 30 projetos C# e 4521 cenarios
   `[Fact]`/`[Theory]`, comparado com os 23 arquivos de teste Python. O relatorio

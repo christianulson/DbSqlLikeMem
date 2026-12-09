@@ -260,13 +260,13 @@ conformidade cobrir o mesmo conjunto de cenarios.
   `tools/catalog_audit.py`; inventario de cobertura em
   `tools/function_coverage.py` e `FUNCTION_COVERAGE.md`.
 - Testes: 50 casos em `test_engine_native.py`, 71 em `test_engine_fidelity.py`,
-  3 em `test_engine_provider_matrix.py`, 23 em `test_engine_parser_features.py`,
+  3 em `test_engine_provider_matrix.py`, 24 em `test_engine_parser_features.py`,
   12 em `test_engine_core_features.py`, 8 em `test_engine_transactions_native.py`,
   6 em `test_engine_plans.py`, 10 em `test_engine_ddl_scenarios.py`,
   11 em `test_engine_provider_scenarios.py`, 13 em `test_engine_dml_scenarios.py`,
   13 em `test_engine_integrations.py`, 4 em `test_engine_schema.py`,
   3 em `test_engine_universal_equivalence.py`, 22 nas extensoes e 1 no
-  benchmark; 228 casos na suite do motor e 319 em `code/tests`.
+  benchmark; 229 casos na suite do motor e 320 em `code/tests`.
 - Inventario C#: `tools/test_inventory.py` mapeia 30 projetos e 4521 cenarios
   `[Fact]`/`[Theory]` para os 28 arquivos Python, com relatorio em
   `TEST_INVENTORY.md`. Integracoes .NET sao marcadas como N/A e os equivalentes
@@ -300,7 +300,8 @@ conformidade cobrir o mesmo conjunto de cenarios.
   `ALTER TABLE ADD COLUMN` com default preenche linhas existentes e rejeita
   `NOT NULL DEFAULT NULL` e coluna duplicada. `EXECUTE BLOCK` aceita
   parametros declarados com default/`?`, `RETURNS` e soma o `rowcount` das DML
-  internas.
+  internas. Procedures Firebird aceitam declaracoes antes do `BEGIN`, `RETURNS`
+  e `SELECT ... INTO`/`FOR SELECT ... INTO` no corpo.
 - Auditoria: `tools/catalog_audit.py` agora le registros multilinha e atributos
   `[ScalarFunction]`, comparando 692 funcoes C# com 764 nomes nativos, sem nomes
   ausentes. A auditoria revelou 168 nomes que nao estavam no catalogo nativo;

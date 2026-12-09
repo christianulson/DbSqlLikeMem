@@ -16,7 +16,7 @@ public sealed class PublicationSafetyTests
         var output = Path.Combine(Path.GetTempPath(), $"dbsql-safety-{Guid.NewGuid():N}");
         Directory.CreateDirectory(output);
         var existing = Path.Combine(output, "Orders.cs");
-        File.WriteAllText(existing, "// keep");
+        await File.WriteAllTextAsync(existing, "// keep", TestContext.Current.CancellationToken);
         try
         {
             var request = new GenerationRequest(
@@ -32,7 +32,7 @@ public sealed class PublicationSafetyTests
                 });
             await Assert.ThrowsAsync<InvalidOperationException>(() => new ClassGenerator().GenerateAsync(
                 request, configuration, _ => "// changed", TestContext.Current.CancellationToken));
-            Assert.Equal("// keep", File.ReadAllText(existing));
+            Assert.Equal("// keep", await File.ReadAllTextAsync(existing, TestContext.Current.CancellationToken));
             Assert.Single(Directory.GetFiles(output));
         }
         finally

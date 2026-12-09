@@ -2652,6 +2652,16 @@ class Parser:
                         break
         if self.match_word("AS"):
             pass
+        declarations = ""
+        if not self.peek().is_keyword("BEGIN"):
+            declarations_start = self.peek().position
+            while not self.peek().is_keyword("BEGIN"):
+                if self.peek().kind is TokenKind.EOF:
+                    raise self.error("Procedure requires BEGIN")
+                self.advance()
+            declarations = self.sql[
+                declarations_start:self.peek().position
+            ].strip()
         body_sql = ""
         if self.match_keyword("BEGIN"):
             body_start = self.peek().position
@@ -2677,6 +2687,8 @@ class Parser:
                             end_token = token
                             break
             body_sql = self.sql[body_start:end_token.position].strip()
+        if declarations:
+            body_sql = f"{declarations}\n{body_sql}"
         return ast.CreateProcedureStatement(
             name,
             tuple(parameters),

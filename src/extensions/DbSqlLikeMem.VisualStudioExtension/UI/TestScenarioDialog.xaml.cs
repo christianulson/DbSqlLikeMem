@@ -150,7 +150,7 @@ public partial class TestScenarioDialog : Window
         foreach (DataRowView rowView in view)
         {
             var selectionColumn = view.Table.ExtendedProperties["SelectionColumn"] as string ?? "_Selected";
-            if (rowView.Row.Field<bool>(selectionColumn) != true)
+            if (rowView.Row[selectionColumn] is not true)
             {
                 continue;
             }

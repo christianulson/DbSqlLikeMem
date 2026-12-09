@@ -668,6 +668,50 @@ class ParserFeatureTests(unittest.TestCase):
                 [(3, "Carol"), (4, "Dave")],
             )
 
+    def test_procedure_returns_select_into_and_for_select(self) -> None:
+        with NativeDatabase("firebird") as database, database.session() as connection:
+            connection.execute(
+                "CREATE TABLE procedure_items (id INT, v INT)"
+            )
+            connection.execute(
+                "INSERT INTO procedure_items VALUES (1, 10), (2, 20)"
+            )
+            connection.execute(
+                "CREATE PROCEDURE sp_sum (min_id INT) RETURNS (total INT) "
+                "AS BEGIN "
+                "SELECT SUM(v) FROM procedure_items "
+                "WHERE id >= min_id INTO total; "
+                "END"
+            )
+            self.assertEqual(
+                connection.execute(
+                    "CALL sp_sum(1, NULL)"
+                ).procedure_parameters,
+                (1, 30),
+            )
+            connection.execute(
+                "CREATE PROCEDURE sp_sum_loop (min_id INT) RETURNS (total INT) "
+                "AS DECLARE v INT; "
+                "BEGIN "
+                "total = 0; "
+                "FOR SELECT v FROM procedure_items "
+                "WHERE id >= min_id INTO v "
+                "DO total = total + v; "
+                "END"
+            )
+            self.assertEqual(
+                connection.execute(
+                    "CALL sp_sum_loop(1, NULL)"
+                ).procedure_parameters,
+                (1, 30),
+            )
+            self.assertEqual(
+                connection.execute(
+                    "CALL sp_sum_loop(2, NULL)"
+                ).procedure_parameters,
+                (2, 20),
+            )
+
     def test_firebird_execute_block_returns(self) -> None:
         with NativeDatabase("firebird") as database, database.session() as connection:
             connection.execute(
