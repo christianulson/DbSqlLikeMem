@@ -1,0 +1,45 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "dbsqllikemem"
+version = "0.1.0"
+description = "In-memory SQL test doubles for Python applications"
+readme = "README.md"
+requires-python = ">=3.11"
+dependencies = ["sqlglot>=28,<29"]
+
+[project.optional-dependencies]
+sqlalchemy = ["SQLAlchemy>=2,<3"]
+metadata-mysql = ["PyMySQL[rsa]>=1.1.2"]
+metadata-postgresql = ["psycopg[binary]>=3.2"]
+metadata-sqlserver = ["pyodbc>=5"]
+metadata-oracle = ["oracledb>=2.4"]
+metadata-firebird = ["firebird-driver>=1.10"]
+metadata-db2 = ["ibm_db>=3.2"]
+
+[project.scripts]
+dbsqllikemem = "dbsqllikemem.cli:main"
+dbsqllikemem-explorer = "dbsqllikemem_explorer_core.cli:main"
+dbsqllikemem-metadata-bridge = "dbsqllikemem_metadata_bridge:main"
+dbsqllikemem-benchmark = "dbsqllikemem_benchmarks:main"
+
+[tool.setuptools]
+packages = [
+    "dbsqllikemem",
+    "dbsqllikemem.engine",
+    "dbsqllikemem.interception",
+    "dbsqllikemem.providers",
+    "dbsqllikemem.scalar_functions",
+    "dbsqllikemem_explorer_core",
+    "dbsqllikemem_explorer_core.catalogs",
+    "dbsqllikemem_metadata_bridge",
+    "dbsqllikemem_benchmarks",
+]
+
+[tool.setuptools.package-dir]
+dbsqllikemem = "code/dbsqllikemem"
+dbsqllikemem_explorer_core = "extensions/dbsqllikemem_explorer_core"
+dbsqllikemem_metadata_bridge = "extensions/dbsqllikemem_metadata_bridge"
+dbsqllikemem_benchmarks = "benchmark/dbsqllikemem_benchmarks"

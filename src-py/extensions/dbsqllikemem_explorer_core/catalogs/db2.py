@@ -1,0 +1,111 @@
+"""Catalog SQL for db2, ported from SqlMetadataQueryFactory.cs."""
+
+QUERIES = {
+    'list_objects': r'''
+SELECT RTRIM(TABSCHEMA) AS SchemaName
+     , RTRIM(TABNAME) AS ObjectName,
+       CASE TYPE WHEN 'T' THEN 'Table' WHEN 'V' THEN 'View' ELSE TYPE END AS ObjectType
+FROM SYSCAT.TABLES
+WHERE TYPE IN ('T','V')
+
+UNION ALL
+SELECT RTRIM(ROUTINESCHEMA) AS SchemaName
+     , RTRIM(ROUTINENAME) AS ObjectName
+     , CASE ROUTINETYPE WHEN 'F' THEN 'Function' ELSE 'Procedure' END AS ObjectType
+FROM SYSCAT.ROUTINES
+WHERE ROUTINETYPE IN ('P', 'F')
+
+UNION ALL
+SELECT RTRIM(SEQSCHEMA) AS SchemaName
+     , RTRIM(SEQNAME) AS ObjectName
+     , 'Sequence' AS ObjectType
+FROM SYSCAT.SEQUENCES
+WHERE 1=1
+
+ORDER BY SchemaName, ObjectType, ObjectName;
+''',
+    'object_columns': r'''
+SELECT RTRIM(COLNAME) AS ColumnName, RTRIM(TYPENAME) AS DataType, COLNO AS Ordinal,
+       CASE NULLS WHEN 'Y' THEN 'YES' ELSE 'NO' END AS IsNullable,
+       CASE IDENTITY WHEN 'Y' THEN 'identity' ELSE '' END AS Extra,
+       DEFAULT AS DefaultValue,
+       LENGTH AS CharMaxLen,
+       CASE TYPENAME WHEN 'DECIMAL' THEN LENGTH WHEN 'NUMERIC' THEN LENGTH ELSE NULL END AS NumPrecision,
+       SCALE AS NumScale,
+       RTRIM(TYPENAME) AS ColumnType,
+       '' AS ColumnGenerated
+FROM SYSCAT.COLUMNS
+WHERE TABSCHEMA = @schemaName AND TABNAME = @objectName
+ORDER BY COLNO;
+''',
+    'primary_key': r'''
+SELECT RTRIM(c.COLNAME) AS ColumnName
+FROM SYSCAT.TABCONST t
+JOIN SYSCAT.KEYCOLUSE c ON c.CONSTNAME = t.CONSTNAME AND c.TABSCHEMA = t.TABSCHEMA
+WHERE t.TYPE='P' AND t.TABSCHEMA=@schemaName AND t.TABNAME=@objectName
+ORDER BY c.COLSEQ;
+''',
+    'indexes': r'''
+SELECT RTRIM(i.INDNAME) AS IndexName, i.UNIQUERULE AS UniqueRule, RTRIM(c.COLNAME) AS ColumnName, c.COLSEQ AS Seq
+FROM SYSCAT.INDEXES i
+JOIN SYSCAT.INDEXCOLUSE c ON c.INDSCHEMA=i.INDSCHEMA AND c.INDNAME=i.INDNAME
+WHERE i.TABSCHEMA=@schemaName AND i.TABNAME=@objectName
+ORDER BY i.INDNAME, c.COLSEQ;
+''',
+    'foreign_keys': r'''
+SELECT RTRIM(k.COLNAME) AS ColumnName, RTRIM(r.REFTABNAME) AS RefTable, RTRIM(rk.COLNAME) AS RefColumn
+     , RTRIM(r.CONSTNAME) AS ConstraintName, k.COLSEQ AS Seq, RTRIM(r.REFTABSCHEMA) AS RefSchema
+FROM SYSCAT.REFERENCES r
+JOIN SYSCAT.KEYCOLUSE k ON k.CONSTNAME=r.CONSTNAME AND k.TABSCHEMA=r.TABSCHEMA
+JOIN SYSCAT.KEYCOLUSE rk ON rk.CONSTNAME=r.REFKEYNAME AND rk.TABSCHEMA=r.REFTABSCHEMA AND rk.COLSEQ=k.COLSEQ
+WHERE r.TABSCHEMA=@schemaName AND r.TABNAME=@objectName
+ORDER BY k.COLSEQ;
+''',
+    'triggers': r'''
+SELECT RTRIM(TRIGNAME) AS TriggerName
+FROM SYSCAT.TRIGGERS
+WHERE TABSCHEMA=@schemaName AND TABNAME=@objectName
+ORDER BY TRIGNAME;
+''',
+    'sequence_metadata': r'''
+SELECT BIGINT(START) AS StartValue
+     , BIGINT(INCREMENT) AS IncrementBy
+     , CAST(NULL AS BIGINT) AS CurrentValue
+FROM SYSCAT.SEQUENCES
+WHERE RTRIM(SEQSCHEMA)=@schemaName AND RTRIM(SEQNAME)=@objectName;
+''',
+    'routine_metadata': r'''
+SELECT RTRIM(ROUTINESCHEMA) AS SchemaName
+     , RTRIM(ROUTINENAME) AS ObjectName
+     , CASE ROUTINETYPE WHEN 'F' THEN 'Function' ELSE 'Procedure' END AS RoutineType
+     , COALESCE(TEXT, '') AS BodySql
+     , COALESCE(RETURNS, '') AS ReturnTypeSql
+  FROM SYSCAT.ROUTINES
+ WHERE RTRIM(ROUTINESCHEMA)=@schemaName
+   AND RTRIM(ROUTINENAME)=@objectName;
+''',
+    'routine_parameters': r'''
+SELECT RTRIM(ROUTINESCHEMA) AS SchemaName
+     , RTRIM(ROUTINENAME) AS ObjectName
+     , CASE
+         WHEN ORDINAL = 0 THEN 'RETURN'
+         WHEN COALESCE(PARM_MODE, 'IN') IN ('O', 'OUT') THEN 'OUT'
+         ELSE 'IN'
+       END AS ParameterMode
+     , COALESCE(RTRIM(PARMNAME), 'return') AS ParameterName
+     , COALESCE(RTRIM(TYPENAME), '') AS DataType
+     , ORDINAL AS Ordinal
+     , COALESCE(DEFAULT, '') AS DefaultValue
+     , CASE WHEN NULLS = 'Y' THEN 'YES' ELSE 'NO' END AS IsNullable
+     , LENGTH AS CharMaxLen
+     , CASE TYPENAME WHEN 'DECIMAL' THEN LENGTH WHEN 'NUMERIC' THEN LENGTH ELSE NULL END AS NumPrecision
+     , SCALE AS NumScale
+     , CASE WHEN COALESCE(PARM_MODE, '') = 'V' THEN '1' ELSE '0' END AS IsVariadic
+     , '0' AS IsOrderByClause
+     , '0' AS IsFrameClause
+  FROM SYSCAT.ROUTINEPARMS
+ WHERE RTRIM(ROUTINESCHEMA)=@schemaName
+   AND RTRIM(ROUTINENAME)=@objectName
+ ORDER BY ORDINAL;
+''',
+}
