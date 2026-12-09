@@ -33,6 +33,12 @@ def sqlalchemy_engine(
         poolclass=NullPool,
     )
 
+    @event.listens_for(engine, "begin")
+    def begin_driver_transaction(connection):
+        fixture = connection.connection.driver_connection
+        if not fixture.in_transaction:
+            fixture.begin()
+
     @event.listens_for(engine, "savepoint")
     def begin_savepoint_transaction(connection, _name):
         fixture = connection.connection.driver_connection

@@ -6,6 +6,7 @@ the original token spelling so aliases and error messages stay stable.
 
 from __future__ import annotations
 
+from dataclasses import replace
 from decimal import Decimal
 import re
 from typing import Sequence
@@ -132,6 +133,17 @@ class Parser:
             return self.advance()
         raise self.error(f"Expected {kind.value} but found {token.text or 'end of statement'}")
 
+    def match_word(self, *names: str) -> bool:
+        """Consume a keyword or an identifier with the given spelling."""
+
+        token = self.peek()
+        if token.kind in (TokenKind.KEYWORD, TokenKind.IDENTIFIER) and str(
+            token.text
+        ).upper() in {name.upper() for name in names}:
+            self.advance()
+            return True
+        return False
+
     def expect_identifier(self, what: str = "identifier") -> str:
         """Consume an identifier, accepting non-reserved keywords as names."""
 
@@ -174,7 +186,7 @@ class Parser:
             if keyword == "SELECT":
                 statement = self.parse_select()
             elif keyword == "WITH":
-                statement = self.parse_select()
+                statement = self.parse_with()
             elif keyword in {"INSERT", "REPLACE"}:
                 statement = self.parse_insert()
             elif keyword == "UPDATE":
@@ -189,6 +201,8 @@ class Parser:
                 statement = self.parse_execute()
             elif keyword == "CREATE":
                 statement = self.parse_create()
+            elif keyword == "RECREATE":
+                statement = self.parse_recreate()
             elif keyword == "DROP":
                 statement = self.parse_drop()
             elif keyword == "TRUNCATE":
@@ -207,10 +221,28 @@ class Parser:
 
     # --- statements ------------------------------------------------------
 
+    def parse_with(self) -> ast.Statement:
+        """Parse WITH followed by SELECT, INSERT, UPDATE or DELETE."""
+
+        ctes = self.parse_ctes_if_present()
+        token = self.peek()
+        keyword = str(token.value).upper()
+        if keyword in {"INSERT", "REPLACE"}:
+            return replace(self.parse_insert(), ctes=ctes)
+        if keyword == "UPDATE":
+            return replace(self.parse_update(), ctes=ctes)
+        if keyword == "DELETE":
+            return replace(self.parse_delete(), ctes=ctes)
+        return self._parse_select_compound(ctes)
+
     def parse_select(self) -> ast.Statement:
         """Parse a SELECT statement or a compound set query."""
 
-        ctes = self.parse_ctes_if_present()
+        return self._parse_select_compound(self.parse_ctes_if_present())
+
+    def _parse_select_compound(self, ctes: tuple[ast.Cte, ...]) -> ast.Statement:
+        """Parse a SELECT compound after its optional WITH prefix."""
+
         parts = [self.parse_select_core()]
         operators: list[str] = []
         while True:
@@ -228,21 +260,55 @@ class Parser:
         order_by = self.parse_order_by()
         limit, offset = self.parse_limit_offset()
         for_json = None
+        locking = None
         if self.match_keyword("FOR"):
-            self.expect_keyword("JSON")
-            mode = "AUTO" if self.match_keyword("AUTO") else "PATH"
-            self.match_keyword("PATH")
-            for_json = mode
-            self.match_symbol(TokenKind.COMMA)
-            if (
-                self.peek().kind in (TokenKind.IDENTIFIER, TokenKind.KEYWORD)
-                and self.peek().text.upper() == "WITHOUT_ARRAY_WRAPPER"
-            ):
-                self.advance()
-                for_json += ":RAW"
-            elif self.match_keyword("WITHOUT"):
-                self.expect_identifier("ARRAY_WRAPPER")
-                for_json += ":RAW"
+            if self.match_keyword("JSON"):
+                mode = "AUTO" if self.match_word("AUTO") else "PATH"
+                self.match_word("PATH")
+                for_json = mode
+                self.match_symbol(TokenKind.COMMA)
+                if (
+                    self.peek().kind in (TokenKind.IDENTIFIER, TokenKind.KEYWORD)
+                    and self.peek().text.upper() == "WITHOUT_ARRAY_WRAPPER"
+                ):
+                    self.advance()
+                    for_json += ":RAW"
+                elif self.match_keyword("WITHOUT"):
+                    self.expect_identifier("ARRAY_WRAPPER")
+                    for_json += ":RAW"
+            elif self.match_keyword("UPDATE"):
+                if self.dialect.name not in {"mysql", "mariadb", "postgresql"}:
+                    raise self.error(
+                        "SELECT locking clauses are not supported by this dialect"
+                    )
+                locking = "FOR UPDATE"
+                if self.match_word("NOWAIT"):
+                    locking += " NOWAIT"
+                elif self.match_word("SKIP"):
+                    self.match_word("LOCKED")
+                    locking += " SKIP LOCKED"
+            elif self.match_word("SHARE"):
+                if self.dialect.name not in {"mysql", "mariadb", "postgresql"}:
+                    raise self.error(
+                        "SELECT locking clauses are not supported by this dialect"
+                    )
+                locking = "FOR SHARE"
+                if self.match_word("NOWAIT"):
+                    locking += " NOWAIT"
+                elif self.match_word("SKIP"):
+                    self.match_word("LOCKED")
+                    locking += " SKIP LOCKED"
+            else:
+                raise self.error("Expected JSON, UPDATE or SHARE after FOR")
+        elif self.match_word("LOCK"):
+            if self.dialect.name not in {"mysql", "mariadb"}:
+                raise self.error(
+                    "LOCK IN SHARE MODE is not supported by this dialect"
+                )
+            self.expect_keyword("IN")
+            self.match_word("SHARE")
+            self.match_word("MODE")
+            locking = "LOCK IN SHARE MODE"
         if len(parts) == 1 and not operators:
             part = parts[0]
             return ast.SelectStatement(
@@ -256,22 +322,46 @@ class Parser:
                 limit=limit if limit is not None else part.limit,
                 offset=offset if offset is not None else part.offset,
                 distinct=part.distinct,
+                distinct_on=part.distinct_on,
+                grouping_sets=part.grouping_sets,
                 ctes=ctes,
                 for_json=for_json,
+                locking=locking,
+                into=part.into,
+                calc_found_rows=part.calc_found_rows,
             )
-        return ast.UnionStatement(tuple(parts), tuple(operators), tuple(order_by), limit, offset, ctes)
+        return ast.UnionStatement(
+            tuple(parts),
+            tuple(operators),
+            tuple(order_by),
+            limit,
+            offset,
+            ctes,
+            locking,
+        )
 
     def parse_ctes_if_present(self) -> tuple[ast.Cte, ...]:
         """Parse an optional WITH prefix."""
 
         if not self.match_keyword("WITH"):
             return ()
+        self.dialect.require("cte", "WITH")
         recursive = self.match_keyword("RECURSIVE")
         ctes: list[ast.Cte] = []
         while True:
             name = self.expect_identifier("CTE name")
             columns = tuple(self.parse_optional_column_list())
             self.expect_keyword("AS")
+            if self.peek().text.upper() in {"MATERIALIZED", "NOT"}:
+                if not self.dialect.supports_cte_materialized:
+                    raise self.error(
+                        "MATERIALIZED CTE hints are not supported by this dialect"
+                    )
+                self.dialect.require("materialized", "MATERIALIZED CTE")
+                if self.match_word("NOT"):
+                    self.match_word("MATERIALIZED")
+                else:
+                    self.match_word("MATERIALIZED")
             self.expect_symbol(TokenKind.LPAREN)
             select = self.parse_select()
             self.expect_symbol(TokenKind.RPAREN)
@@ -286,16 +376,44 @@ class Parser:
         """Parse a single SELECT block without ORDER BY or LIMIT."""
 
         self.expect_keyword("SELECT")
+        calc_found_rows = False
+        if (
+            self.peek().kind in (TokenKind.IDENTIFIER, TokenKind.KEYWORD)
+            and self.peek().text.upper() == "SQL_CALC_FOUND_ROWS"
+        ):
+            if self.dialect.name not in {"mysql", "mariadb"}:
+                raise self.error(
+                    "SQL_CALC_FOUND_ROWS is not supported by this dialect"
+                )
+            self.advance()
+            calc_found_rows = True
         distinct = self.match_keyword("DISTINCT")
+        distinct_on: tuple[ast.Expr, ...] = ()
+        if distinct and self.peek().text.upper() == "ON":
+            if self.dialect.name != "postgresql":
+                raise self.error("DISTINCT ON is not supported by this dialect")
+            self.advance()
+            self.expect_symbol(TokenKind.LPAREN)
+            values = [self.parse_expression()]
+            while self.match_symbol(TokenKind.COMMA):
+                values.append(self.parse_expression())
+            self.expect_symbol(TokenKind.RPAREN)
+            distinct_on = tuple(values)
         if not distinct:
             self.match_keyword("ALL")
 
         limit = None
+        if self.peek().is_keyword("TOP") and not self.dialect.supports_top:
+            raise self.error("TOP is not supported by this dialect")
         if self.match_keyword("TOP"):
-            limit = self.parse_expression()
+            limit = self.parse_row_limit()
             self.match_keyword("PERCENT")
+            self.match_keyword("WITH")
+            self.match_keyword("TIES")
+        if self.peek().is_keyword("FIRST") and not self.dialect.supports_first:
+            raise self.error("FIRST is not supported by this dialect")
         if self.match_keyword("FIRST"):
-            limit = self.parse_expression()
+            limit = self.parse_row_limit()
         offset_clause = None
         if self.match_keyword("SKIP"):
             offset_clause = self.parse_expression()
@@ -303,6 +421,12 @@ class Parser:
         items = [self.parse_select_item()]
         while self.match_symbol(TokenKind.COMMA):
             items.append(self.parse_select_item())
+
+        into = None
+        if self.match_keyword("INTO"):
+            if self.dialect.name not in {"sqlserver", "sqlazure", "postgresql"}:
+                raise self.error("SELECT INTO is not supported by this dialect")
+            into = self.parse_table_source()
 
         source = None
         joins: list[ast.Join] = []
@@ -315,11 +439,42 @@ class Parser:
             where = self.parse_expression()
 
         group_by: list[ast.Expr] = []
+        grouping_sets: tuple[tuple[ast.Expr, ...], ...] = ()
         if self.match_keyword("GROUP"):
             self.expect_keyword("BY")
-            group_by.append(self.parse_expression())
-            while self.match_symbol(TokenKind.COMMA):
+            if self.match_word("GROUPING"):
+                if not self.match_word("SETS"):
+                    raise self.error("Expected SETS after GROUPING")
+                self.expect_symbol(TokenKind.LPAREN)
+                sets: list[tuple[ast.Expr, ...]] = []
+                while not self.match_symbol(TokenKind.RPAREN):
+                    self.expect_symbol(TokenKind.LPAREN)
+                    values: list[ast.Expr] = []
+                    if not self.match_symbol(TokenKind.RPAREN):
+                        values.append(self.parse_expression())
+                        while self.match_symbol(TokenKind.COMMA):
+                            values.append(self.parse_expression())
+                        self.expect_symbol(TokenKind.RPAREN)
+                    sets.append(tuple(values))
+                    if not self.match_symbol(TokenKind.COMMA):
+                        self.expect_symbol(TokenKind.RPAREN)
+                        break
+                grouping_sets = tuple(sets)
+                group_by = [expr for group in sets for expr in group]
+            elif self.match_word("ROLLUP") or self.match_word("CUBE"):
+                self.expect_symbol(TokenKind.LPAREN)
+                values = [self.parse_expression()]
+                while self.match_symbol(TokenKind.COMMA):
+                    values.append(self.parse_expression())
+                self.expect_symbol(TokenKind.RPAREN)
+                group_by = list(values)
+                grouping_sets = tuple(
+                    tuple(values[:index]) for index in range(len(values), -1, -1)
+                )
+            else:
                 group_by.append(self.parse_expression())
+                while self.match_symbol(TokenKind.COMMA):
+                    group_by.append(self.parse_expression())
 
         having = None
         if self.match_keyword("HAVING"):
@@ -335,14 +490,34 @@ class Parser:
             limit=limit,
             offset=offset_clause,
             distinct=distinct,
+            distinct_on=distinct_on,
+            grouping_sets=grouping_sets,
+            into=into,
+            calc_found_rows=calc_found_rows,
         )
+
+    def parse_row_limit(self) -> ast.Expr:
+        """Parse a TOP/FIRST row limit without consuming the projection star."""
+
+        if self.peek().kind is TokenKind.NUMBER:
+            token = self.advance()
+            return ast.Literal(token.value)
+        if self.match_symbol(TokenKind.LPAREN):
+            expression = self.parse_expression()
+            self.expect_symbol(TokenKind.RPAREN)
+            return expression
+        return self.parse_expression()
 
     def parse_limit_offset(self) -> tuple[ast.Expr | None, ast.Expr | None]:
         """Parse the trailing LIMIT/OFFSET/FETCH clause."""
 
         limit = None
         offset = None
-        if self.match_keyword("LIMIT"):
+        if self.match_keyword("ROWS"):
+            limit = self.parse_row_limit()
+        elif self.peek().is_keyword("LIMIT") and not self.dialect.supports_limit:
+            raise self.error("LIMIT is not supported by this dialect")
+        elif self.match_keyword("LIMIT"):
             first = self.parse_expression()
             if self.match_symbol(TokenKind.COMMA):
                 offset = first
@@ -350,8 +525,10 @@ class Parser:
             else:
                 limit = first
                 if self.match_keyword("OFFSET"):
+                    self.dialect.require("offset_fetch", "OFFSET")
                     offset = self.parse_expression()
         elif self.match_keyword("OFFSET"):
+            self.dialect.require("offset_fetch", "OFFSET")
             offset = self.parse_expression()
             self.match_keyword("ROWS") or self.match_keyword("ROW")
             if self.match_keyword("FETCH"):
@@ -360,6 +537,7 @@ class Parser:
                 self.match_keyword("ROWS") or self.match_keyword("ROW")
                 self.expect_keyword("ONLY")
         elif self.match_keyword("FETCH"):
+            self.dialect.require("offset_fetch", "FETCH")
             self.match_keyword("FIRST") or self.match_keyword("NEXT")
             limit = self.parse_expression()
             self.match_keyword("ROWS") or self.match_keyword("ROW")
@@ -401,6 +579,7 @@ class Parser:
     def parse_table_source(self) -> "ast.TableSource | ast.TableFunctionSource | ast.DerivedTableSource | ast.PivotSource":
         """Parse a table reference, derived table, function or pivot source."""
 
+        self.match_word("LATERAL")
         token = self.peek()
         if (
             token.kind in (TokenKind.IDENTIFIER, TokenKind.KEYWORD)
@@ -445,7 +624,28 @@ class Parser:
         if self.match_keyword("AS"):
             return self.expect_identifier("alias")
         token = self.peek()
-        if token.kind is TokenKind.IDENTIFIER:
+        if token.kind is TokenKind.IDENTIFIER and str(token.value).upper() not in {
+            "OUTPUT",
+            "USING",
+            "WHERE",
+            "SET",
+            "VALUES",
+            "RETURNING",
+            "ON",
+            "WHEN",
+            "FROM",
+            "JOIN",
+            "GROUP",
+            "ORDER",
+            "HAVING",
+            "UNION",
+            "LIMIT",
+            "OFFSET",
+            "FETCH",
+            "FOR",
+            "PIVOT",
+            "UNPIVOT",
+        }:
             self.advance()
             return str(token.value)
         return None
@@ -454,6 +654,12 @@ class Parser:
         """Wrap a source in a PIVOT or UNPIVOT clause when present."""
 
         if self.match_keyword("UNPIVOT"):
+            include_nulls = False
+            if self.match_word("INCLUDE"):
+                self.match_word("NULLS")
+                include_nulls = True
+            elif self.match_word("EXCLUDE"):
+                self.match_word("NULLS")
             self.expect_symbol(TokenKind.LPAREN)
             value_column = self.expect_identifier("value column")
             self.expect_keyword("FOR")
@@ -468,20 +674,47 @@ class Parser:
                     break
             self.expect_symbol(TokenKind.RPAREN)
             alias = self.parse_optional_table_alias()
-            return ast.UnpivotSource(source, value_column, name_column, tuple(columns), alias)
+            return ast.UnpivotSource(
+                source,
+                value_column,
+                name_column,
+                tuple(columns),
+                alias,
+                include_nulls,
+            )
         if not self.match_keyword("PIVOT"):
             return source
         self.expect_symbol(TokenKind.LPAREN)
-        aggregate = self.parse_expression()
+        aggregates: list[ast.Expr] = []
+        aggregate_aliases: list[str | None] = []
+        aggregates.append(self.parse_expression())
+        aggregate_aliases.append(
+            self.expect_identifier("pivot aggregate alias")
+            if self.match_keyword("AS")
+            else None
+        )
+        while self.match_symbol(TokenKind.COMMA):
+            aggregates.append(self.parse_expression())
+            aggregate_aliases.append(
+                self.expect_identifier("pivot aggregate alias")
+                if self.match_keyword("AS")
+                else None
+            )
+        aggregate = aggregates[0]
         self.expect_keyword("FOR")
         column = self.expect_identifier("pivot column")
         self.expect_keyword("IN")
         self.expect_symbol(TokenKind.LPAREN)
         values: list[str] = []
+        value_aliases: list[str | None] = []
         while not self.match_symbol(TokenKind.RPAREN):
             token = self.peek()
             values.append(str(token.value))
             self.advance()
+            value_alias = None
+            if self.match_word("AS"):
+                value_alias = self.expect_identifier("pivot alias")
+            value_aliases.append(value_alias)
             if not self.match_symbol(TokenKind.COMMA):
                 self.expect_symbol(TokenKind.RPAREN)
                 break
@@ -489,12 +722,25 @@ class Parser:
         alias = self.parse_optional_table_alias()
         if not isinstance(aggregate, ast.FunctionCall):
             raise self.error("PIVOT requires an aggregate function")
-        return ast.PivotSource(source, aggregate, column, tuple(values), alias)
+        return ast.PivotSource(
+            source,
+            aggregate,
+            column,
+            tuple(values),
+            alias,
+            tuple(value_aliases),
+            tuple(aggregates),
+            tuple(aggregate_aliases),
+        )
 
     def parse_table_function_source(self) -> ast.TableFunctionSource:
         """Parse OPENJSON, JSON_TABLE and STRING_SPLIT sources."""
 
         name = self.expect_identifier("table function").upper()
+        if name == "JSON_TABLE":
+            self.dialect.require("json_table", "JSON_TABLE")
+        elif name == "OPENJSON":
+            self.dialect.require("openjson", "OPENJSON")
         self.expect_symbol(TokenKind.LPAREN)
         args: list[ast.Expr] = []
         columns: list[ast.TableFunctionColumn] = []
@@ -626,6 +872,8 @@ class Parser:
             else:
                 self.match_keyword("ASC")
             nulls_first = None
+            if self.peek().is_keyword("NULLS") and not self.dialect.supports_order_by_nulls:
+                raise self.error("NULLS FIRST/LAST is not supported by this dialect")
             if self.match_keyword("NULLS"):
                 if self.match_keyword("FIRST"):
                     nulls_first = True
@@ -664,12 +912,20 @@ class Parser:
                     columns.append(self.expect_identifier("column"))
                 self.expect_symbol(TokenKind.RPAREN)
 
+        output_items: tuple[ast.SelectItem, ...] = ()
+        if self.match_word("OUTPUT"):
+            output_items = self.parse_output_items()
+
         rows: list[tuple[ast.Expr, ...]] = []
         select = None
         default_values = False
         if self.match_keyword("DEFAULT"):
             self.expect_keyword("VALUES")
             default_values = True
+        elif self.match_word("SET"):
+            assignments = self.parse_assignments()
+            columns = [name for name, _ in assignments]
+            rows.append(tuple(expression for _, expression in assignments))
         elif self.match_keyword("VALUES"):
             while True:
                 self.expect_symbol(TokenKind.LPAREN)
@@ -688,28 +944,46 @@ class Parser:
         do_nothing = False
         conflict_assignments: tuple[tuple[str, ast.Expr], ...] = ()
         duplicate_assignments: tuple[tuple[str, ast.Expr], ...] = ()
+        conflict_target_columns: tuple[str, ...] = ()
+        conflict_constraint = None
+        conflict_target_where = None
+        conflict_update_where = None
         if self.match_keyword("ON"):
             if self.match_keyword("CONFLICT"):
-                if self.peek().kind is TokenKind.LPAREN:
-                    self.consume_parenthesized()
+                if not self.dialect.supports_on_conflict:
+                    raise self.error("ON CONFLICT is not supported by this dialect")
+                self.dialect.require("on_conflict", "ON CONFLICT")
+                if self.match_keyword("ON"):
+                    self.expect_keyword("CONSTRAINT")
+                    conflict_constraint = self.parse_qualified_name()
+                elif self.peek().kind is TokenKind.LPAREN:
+                    conflict_target_columns = tuple(self.parse_column_list())
+                if self.match_keyword("WHERE"):
+                    conflict_target_where = self.parse_expression()
                 if self.match_keyword("DO"):
                     if self.match_keyword("NOTHING"):
                         do_nothing = True
                     elif self.match_keyword("UPDATE"):
                         self.expect_keyword("SET")
                         conflict_assignments = self.parse_assignments()
+                        if self.match_keyword("WHERE"):
+                            conflict_update_where = self.parse_expression()
                     else:
                         raise self.error("Expected NOTHING or UPDATE after DO")
                 else:
                     raise self.error("Expected DO after ON CONFLICT")
             elif self.match_keyword("DUPLICATE"):
+                if not self.dialect.supports_on_duplicate:
+                    raise self.error(
+                        "ON DUPLICATE KEY UPDATE is not supported by this dialect"
+                    )
                 self.expect_keyword("KEY")
                 self.expect_keyword("UPDATE")
                 duplicate_assignments = self.parse_assignments()
             else:
                 raise self.error("Expected CONFLICT or DUPLICATE after ON")
 
-        returning = self.parse_returning()
+        returning = output_items or self.parse_returning()
         return ast.InsertStatement(
             source,
             tuple(rows),
@@ -722,6 +996,10 @@ class Parser:
             duplicate_assignments,
             conflict_action,
             partition_names,
+            conflict_target_columns=conflict_target_columns,
+            conflict_constraint=conflict_constraint,
+            conflict_target_where=conflict_target_where,
+            conflict_update_where=conflict_update_where,
         )
 
     def parse_assignments(self) -> tuple[tuple[str, ast.Expr], ...]:
@@ -738,9 +1016,21 @@ class Parser:
                 break
         return tuple(assignments)
 
+    def parse_output_items(self) -> tuple[ast.SelectItem, ...]:
+        """Parse a SQL Server OUTPUT projection."""
+
+        items = [self.parse_select_item()]
+        while self.match_symbol(TokenKind.COMMA):
+            items.append(self.parse_select_item())
+        return tuple(items)
+
     def parse_returning(self) -> tuple[ast.SelectItem, ...]:
         """Parse an optional RETURNING clause."""
 
+        if self.peek().is_keyword("RETURNING") and not self.dialect.supports_returning:
+            raise self.error("RETURNING is not supported by this dialect")
+        if self.peek().is_keyword("RETURNING"):
+            self.dialect.require("returning", "RETURNING")
         if not self.match_keyword("RETURNING"):
             return ()
         items = [self.parse_select_item()]
@@ -753,30 +1043,62 @@ class Parser:
 
         self.expect_keyword("UPDATE")
         source = self.parse_table_source()
+        leading_joins = tuple(self.parse_joins())
         self.expect_keyword("SET")
         assignments = self.parse_assignments()
+        output_items: tuple[ast.SelectItem, ...] = ()
+        if self.match_word("OUTPUT"):
+            output_items = self.parse_output_items()
         from_source = None
+        from_joins: tuple[ast.Join, ...] = ()
         if self.match_keyword("FROM"):
             from_source = self.parse_table_source()
+            from_joins = tuple(self.parse_joins())
         where = None
         if self.match_keyword("WHERE"):
             where = self.parse_expression()
-        returning = self.parse_returning()
-        return ast.UpdateStatement(source, assignments, where, returning, from_source)
+        returning = output_items or self.parse_returning()
+        return ast.UpdateStatement(
+            source,
+            assignments,
+            where,
+            returning,
+            from_source,
+            leading_joins=leading_joins,
+            from_joins=from_joins,
+        )
 
     def parse_delete(self) -> ast.DeleteStatement:
         """Parse a DELETE statement."""
 
         self.expect_keyword("DELETE")
+        if not self.peek().is_keyword("FROM"):
+            self.parse_qualified_name()
+            self.expect_keyword("FROM")
+            source = self.parse_table_source()
+            joins = tuple(self.parse_joins())
+            where = None
+            if self.match_keyword("WHERE"):
+                where = self.parse_expression()
+            returning = self.parse_returning()
+            return ast.DeleteStatement(
+                source,
+                where,
+                returning,
+                delete_joins=joins,
+            )
         self.match_keyword("FROM")
         source = self.parse_table_source()
+        output_items: tuple[ast.SelectItem, ...] = ()
+        if self.match_word("OUTPUT"):
+            output_items = self.parse_output_items()
         using_source = None
         if self.match_keyword("USING"):
             using_source = self.parse_table_source()
         where = None
         if self.match_keyword("WHERE"):
             where = self.parse_expression()
-        returning = self.parse_returning()
+        returning = output_items or self.parse_returning()
         return ast.DeleteStatement(source, where, returning, using_source)
 
     def parse_call(self) -> ast.CallStatement:
@@ -802,8 +1124,12 @@ class Parser:
             return ast.ExecuteStatement(self.parse_expression())
         if block.upper() != "BLOCK":
             raise self.error("Only EXECUTE BLOCK or EXECUTE STATEMENT is supported")
+        parameters: tuple[ast.FunctionParameterSpec, ...] = ()
+        returns: tuple[ast.FunctionParameterSpec, ...] = ()
         if self.peek().kind is TokenKind.LPAREN:
-            self.consume_parenthesized()
+            parameters = self.parse_execute_block_parameters()
+        if self.match_word("RETURNS"):
+            returns = self.parse_execute_block_parameters()
         self.match_keyword("AS")
         declarations_start = self.peek().position
         while not self.peek().is_keyword("BEGIN"):
@@ -837,11 +1163,41 @@ class Parser:
         body = self.sql[body_start:end_token.position].strip()
         if declarations:
             body = f"{declarations}\n{body}"
-        return ast.ExecuteBlockStatement(body)
+        return ast.ExecuteBlockStatement(body, parameters, returns)
+
+    def parse_execute_block_parameters(
+        self,
+    ) -> tuple[ast.FunctionParameterSpec, ...]:
+        """Parse EXECUTE BLOCK parameter or RETURNS declarations."""
+
+        self.expect_symbol(TokenKind.LPAREN)
+        parameters: list[ast.FunctionParameterSpec] = []
+        if not self.match_symbol(TokenKind.RPAREN):
+            while True:
+                name = self.expect_identifier("parameter name")
+                type_name = None
+                if self.peek().kind in (TokenKind.IDENTIFIER, TokenKind.KEYWORD):
+                    parsed_type, raw_args = self.parse_type()
+                    type_name = (
+                        parsed_type
+                        if raw_args is None
+                        else f"{parsed_type}({raw_args})"
+                    )
+                default = None
+                if self.match_operator("=") or self.match_keyword("DEFAULT"):
+                    default = self.parse_expression()
+                parameters.append(
+                    ast.FunctionParameterSpec(name, type_name, default)
+                )
+                if not self.match_symbol(TokenKind.COMMA):
+                    self.expect_symbol(TokenKind.RPAREN)
+                    break
+        return tuple(parameters)
 
     def parse_merge(self) -> ast.MergeStatement:
         """Parse a MERGE statement with ordered matched and not-matched actions."""
 
+        self.dialect.require("merge", "MERGE")
         self.expect_keyword("MERGE")
         self.match_keyword("INTO")
         target = self.parse_table_source()
@@ -879,20 +1235,47 @@ class Parser:
                         "WHEN NOT MATCHED BY TARGET cannot UPDATE; use INSERT"
                     )
                 self.expect_keyword("SET")
-                clauses.append(
-                    ast.MergeClause(
-                        kind,
-                        condition,
-                        "UPDATE",
-                        assignments=self.parse_assignments(),
+                assignments = self.parse_assignments()
+                if self.match_word("DELETE"):
+                    delete_condition = (
+                        self.parse_expression()
+                        if self.match_keyword("WHERE")
+                        else None
                     )
-                )
+                    clauses.append(
+                        ast.MergeClause(
+                            kind,
+                            condition,
+                            "UPDATE_DELETE",
+                            assignments=assignments,
+                            delete_condition=delete_condition,
+                        )
+                    )
+                else:
+                    clauses.append(
+                        ast.MergeClause(
+                            kind,
+                            condition,
+                            "UPDATE",
+                            assignments=assignments,
+                        )
+                    )
             elif self.match_keyword("DELETE"):
                 if kind == "NOT_MATCHED_TARGET":
                     raise self.error(
                         "WHEN NOT MATCHED BY TARGET cannot DELETE; use INSERT"
                     )
-                clauses.append(ast.MergeClause(kind, condition, "DELETE"))
+                delete_condition = (
+                    self.parse_expression() if self.match_keyword("WHERE") else None
+                )
+                clauses.append(
+                    ast.MergeClause(
+                        kind,
+                        condition,
+                        "DELETE",
+                        delete_condition=delete_condition,
+                    )
+                )
             elif self.match_keyword("INSERT"):
                 if kind != "NOT_MATCHED_TARGET":
                     raise self.error(
@@ -925,6 +1308,17 @@ class Parser:
             raise self.error("MERGE requires at least one WHEN clause")
         return ast.MergeStatement(target, source, on, tuple(clauses))
 
+    def parse_recreate(self) -> ast.Statement:
+        """Parse Firebird RECREATE PROCEDURE."""
+
+        self.expect_keyword("RECREATE")
+        if self.match_word("PROCEDURE"):
+            return self.parse_create_procedure(True)
+        if self.match_keyword("TRIGGER"):
+            return self.parse_create_trigger(True)
+        token = self.peek()
+        raise self.error(f"Unsupported RECREATE target {token.text!r}")
+
     def parse_create(self) -> ast.Statement:
         """Parse CREATE TABLE and CREATE SCHEMA statements."""
 
@@ -932,7 +1326,8 @@ class Parser:
         temporary = self.match_keyword("TEMP") or self.match_keyword("TEMPORARY")
         or_replace = False
         if self.match_keyword("OR"):
-            self.expect_keyword("REPLACE")
+            if not (self.match_keyword("REPLACE") or self.match_keyword("ALTER")):
+                raise self.error("Expected REPLACE or ALTER after OR")
             or_replace = True
         if self.match_keyword("SCHEMA"):
             if_not_exists = False
@@ -945,11 +1340,14 @@ class Parser:
         if self.match_keyword("SEQUENCE"):
             return self.parse_create_sequence()
 
+        if self.match_word("PROCEDURE"):
+            return self.parse_create_procedure(or_replace)
+
         if self.match_keyword("FUNCTION"):
             return self.parse_create_function(or_replace)
 
         if self.match_keyword("TRIGGER"):
-            return self.parse_create_trigger()
+            return self.parse_create_trigger(or_replace)
 
         if self.match_keyword("VIEW"):
             if_not_exists = False
@@ -977,9 +1375,14 @@ class Parser:
             name = self.expect_identifier("index name")
             self.expect_keyword("ON")
             source = self.parse_object_source()
-            columns = self.parse_column_list()
+            columns, expressions = self.parse_index_columns()
             return ast.CreateIndexStatement(
-                name, source, tuple(columns), unique_index, if_not_exists
+                name,
+                source,
+                tuple(columns),
+                unique_index,
+                if_not_exists,
+                tuple(expressions),
             )
         if unique_index:
             raise self.error("Expected INDEX after UNIQUE")
@@ -1172,6 +1575,28 @@ class Parser:
         self.expect_symbol(TokenKind.RPAREN)
         return columns
 
+    def parse_index_columns(self) -> tuple[list[str], list[ast.Expr]]:
+        """Parse plain columns and functional index expressions."""
+
+        self.expect_symbol(TokenKind.LPAREN)
+        columns: list[str] = []
+        expressions: list[ast.Expr] = []
+        while True:
+            if self.match_symbol(TokenKind.LPAREN):
+                expressions.append(self.parse_expression())
+                self.expect_symbol(TokenKind.RPAREN)
+            elif (
+                self.peek().kind in (TokenKind.IDENTIFIER, TokenKind.KEYWORD)
+                and self.peek(1).kind is TokenKind.LPAREN
+            ):
+                expressions.append(self.parse_expression())
+            else:
+                columns.append(self.expect_identifier("column"))
+            if not self.match_symbol(TokenKind.COMMA):
+                break
+        self.expect_symbol(TokenKind.RPAREN)
+        return columns, expressions
+
     def parse_optional_column_list(self) -> list[str]:
         """Parse a column list when the next token opens one."""
 
@@ -1231,9 +1656,17 @@ class Parser:
 
         name = self.expect_identifier("column name")
         sql_type, raw_args = self.parse_type()
+        serial_types = {
+            "SERIAL": "INT",
+            "BIGSERIAL": "BIGINT",
+            "SMALLSERIAL": "SMALLINT",
+        }
+        serial_type = serial_types.get(sql_type.upper())
         nullable = True
         primary_key = False
-        identity = False
+        identity = serial_type is not None
+        if serial_type is not None:
+            sql_type = serial_type
         unique = False
         default = None
         references = None
@@ -1254,6 +1687,8 @@ class Parser:
                 self.expect_keyword("KEY")
                 primary_key = True
                 nullable = False
+                if self.dialect.name == "sqlite" and sql_type.upper() == "INTEGER":
+                    identity = True
             elif self.match_keyword("IDENTITY"):
                 identity = True
                 if self.peek().kind is TokenKind.LPAREN:
@@ -1381,6 +1816,14 @@ class Parser:
             if self.match_keyword("ON"):
                 source = self.parse_object_source()
             return ast.DropIndexStatement(name, source, if_exists)
+        if self.match_word("PROCEDURE"):
+            if_exists = False
+            if self.match_keyword("IF"):
+                self.expect_keyword("EXISTS")
+                if_exists = True
+            return ast.DropProcedureStatement(
+                self.parse_qualified_name(), if_exists
+            )
         if self.match_keyword("FUNCTION"):
             if_exists = False
             if self.match_keyword("IF"):
@@ -1417,17 +1860,28 @@ class Parser:
         return ast.DropTableStatement(self.parse_table_source(), if_exists, temporary)
 
     def parse_pragma(self) -> ast.PragmaStatement:
-        """Parse a PRAGMA command as a no-op compatibility statement."""
+        """Parse a PRAGMA command, including SQLite table_info introspection."""
 
         self.advance()
         name = self.expect_identifier("pragma name")
+        schema = None
+        if self.match_symbol(TokenKind.DOT):
+            schema = name
+            name = self.expect_identifier("pragma name")
         value = None
+        argument = None
         if self.match_operator("="):
             value = self.peek().text
             self.advance()
         elif self.peek().kind is TokenKind.LPAREN:
-            self.consume_parenthesized()
-        return ast.PragmaStatement(name, value)
+            self.advance()
+            if self.peek().kind is not TokenKind.RPAREN:
+                argument = str(self.peek().value)
+                self.advance()
+            while self.peek().kind is not TokenKind.RPAREN:
+                self.advance()
+            self.expect_symbol(TokenKind.RPAREN)
+        return ast.PragmaStatement(name, value, schema, argument)
 
     def parse_transaction(self) -> ast.TransactionStatement:
         """Parse a transaction-control command."""
@@ -1541,7 +1995,20 @@ class Parser:
 
         operator = self.match_operator("=", "<>", "!=", "<", "<=", ">", ">=", "<=>")
         if operator is not None:
-            return ast.BinaryOp(operator, left, self.parse_additive())
+            right = self.parse_additive()
+            if (
+                isinstance(right, ast.FunctionCall)
+                and right.name.upper() in {"ANY", "ALL"}
+                and len(right.args) == 1
+                and isinstance(right.args[0], ast.ArrayLiteral)
+            ):
+                if operator in {"=", "<>", "!="}:
+                    return ast.InList(
+                        left,
+                        right.args[0].items,
+                        operator != "=",
+                    )
+            return ast.BinaryOp(operator, left, right)
         return left
 
     def parse_additive(self) -> ast.Expr:
@@ -1619,8 +2086,16 @@ class Parser:
             return self.parse_case()
         if token.kind is TokenKind.KEYWORD and token.text.upper() in {"CAST", "TRY_CAST"}:
             return self.parse_cast()
-        if token.kind is TokenKind.KEYWORD and token.text.upper() == "CONVERT":
-            return self.parse_convert()
+        if (
+            token.kind in (TokenKind.KEYWORD, TokenKind.IDENTIFIER)
+            and str(token.value).upper() in {"CONVERT", "TRY_CONVERT"}
+        ):
+            return self.parse_convert(str(token.value).upper() == "TRY_CONVERT")
+        if (
+            token.kind in (TokenKind.KEYWORD, TokenKind.IDENTIFIER)
+            and str(token.value).upper() in {"PARSE", "TRY_PARSE"}
+        ):
+            return self.parse_parse()
         if (
             token.kind in (TokenKind.KEYWORD, TokenKind.IDENTIFIER)
             and str(token.value).upper() == "EXTRACT"
@@ -1726,6 +2201,23 @@ class Parser:
     def parse_function(self, name: str) -> ast.Expr:
         """Parse a function call after its name has been consumed."""
 
+        upper_name = name.upper()
+        if upper_name == "FOUND_ROWS" and self.dialect.name not in {
+            "mysql",
+            "mariadb",
+            "sqlserver",
+            "sqlazure",
+        }:
+            raise self.error("FOUND_ROWS is not supported by this dialect")
+        if upper_name == "ROW_COUNT" and self.dialect.name not in {
+            "mysql",
+            "mariadb",
+            "postgresql",
+            "oracle",
+            "sqlserver",
+            "sqlazure",
+        }:
+            raise self.error("ROW_COUNT is not supported by this dialect")
         self.expect_symbol(TokenKind.LPAREN)
         distinct = self.match_keyword("DISTINCT")
         if not distinct:
@@ -1733,20 +2225,39 @@ class Parser:
         if self.peek().kind is TokenKind.OPERATOR and self.peek().text == "*":
             self.advance()
             self.expect_symbol(TokenKind.RPAREN)
+            filter_expr = self.parse_aggregate_filter()
             if self.match_keyword("OVER"):
+                self.dialect.require("window", "Window functions")
                 spec = self.parse_window_spec()
                 return ast.WindowFunctionCall(name.upper(), (ast.Star(),), spec, distinct)
-            return ast.FunctionCall(name.upper(), (ast.Star(),), distinct)
+            return ast.FunctionCall(
+                name.upper(), (ast.Star(),), distinct, filter_expr
+            )
         args: list[ast.Expr] = []
         if self.peek().kind is not TokenKind.RPAREN:
             args.append(self.parse_expression())
             while self.match_symbol(TokenKind.COMMA):
                 args.append(self.parse_expression())
         self.expect_symbol(TokenKind.RPAREN)
+        filter_expr = self.parse_aggregate_filter()
         if self.match_keyword("OVER"):
+            self.dialect.require("window", "Window functions")
             spec = self.parse_window_spec()
             return ast.WindowFunctionCall(name.upper(), tuple(args), spec, distinct)
-        return ast.FunctionCall(name.upper(), tuple(args), distinct)
+        return ast.FunctionCall(
+            name.upper(), tuple(args), distinct, filter_expr
+        )
+
+    def parse_aggregate_filter(self) -> ast.Expr | None:
+        """Parse an optional aggregate FILTER (WHERE ...) clause."""
+
+        if not self.match_word("FILTER"):
+            return None
+        self.expect_symbol(TokenKind.LPAREN)
+        self.expect_keyword("WHERE")
+        condition = self.parse_expression()
+        self.expect_symbol(TokenKind.RPAREN)
+        return condition
 
     def parse_window_spec(self) -> ast.WindowSpec:
         """Parse the OVER (PARTITION BY ... ORDER BY ...) clause."""
@@ -1803,24 +2314,43 @@ class Parser:
         """Parse CAST and TRY_CAST expressions."""
 
         token = self.advance()
-        safe = str(token.value).upper() == "TRY_CAST"
+        source = str(token.value).upper()
+        safe = source == "TRY_CAST"
         self.expect_symbol(TokenKind.LPAREN)
         operand = self.parse_expression()
         self.expect_keyword("AS")
         type_name, raw_args = self.parse_type()
         self.expect_symbol(TokenKind.RPAREN)
-        return ast.Cast(operand, type_name, raw_args, safe)
+        return ast.Cast(operand, type_name, raw_args, safe, source)
 
-    def parse_convert(self) -> ast.Expr:
-        """Parse a CONVERT expression using the comma-separated form."""
+    def parse_convert(self, safe: bool = False) -> ast.Expr:
+        """Parse a CONVERT or TRY_CONVERT expression using the comma-separated form."""
 
-        self.expect_keyword("CONVERT")
+        token = self.advance()
+        source = str(token.value).upper()
         self.expect_symbol(TokenKind.LPAREN)
         type_name, raw_args = self.parse_type()
         self.expect_symbol(TokenKind.COMMA)
         operand = self.parse_expression()
+        if self.match_symbol(TokenKind.COMMA):
+            self.parse_expression()
         self.expect_symbol(TokenKind.RPAREN)
-        return ast.Cast(operand, type_name, raw_args, False)
+        return ast.Cast(operand, type_name, raw_args, safe, source)
+
+    def parse_parse(self) -> ast.Expr:
+        """Parse a SQL Server PARSE or TRY_PARSE expression."""
+
+        token = self.advance()
+        source = str(token.value).upper()
+        safe = source == "TRY_PARSE"
+        self.expect_symbol(TokenKind.LPAREN)
+        operand = self.parse_expression()
+        self.expect_keyword("AS")
+        type_name, raw_args = self.parse_type()
+        if self.match_keyword("USING"):
+            self.parse_expression()
+        self.expect_symbol(TokenKind.RPAREN)
+        return ast.Cast(operand, type_name, raw_args, safe, source)
 
     # --- sequences and ALTER --------------------------------------------
 
@@ -1856,6 +2386,7 @@ class Parser:
     def parse_create_sequence(self) -> ast.CreateSequenceStatement:
         """Parse a CREATE SEQUENCE statement."""
 
+        self.dialect.require("sequence", "CREATE SEQUENCE")
         if_not_exists = False
         if self.match_keyword("IF"):
             self.expect_keyword("NOT")
@@ -1864,6 +2395,7 @@ class Parser:
         name = self.parse_qualified_name()
         start = 1
         increment = 1
+        owned_by = None
         while True:
             if self.match_keyword("START"):
                 self.match_keyword("WITH")
@@ -1880,11 +2412,24 @@ class Parser:
             elif self.match_keyword("NO"):
                 if not (self.match_keyword("CYCLE") or self.match_keyword("MINVALUE") or self.match_keyword("MAXVALUE") or self.match_keyword("CACHE")):
                     raise self.error("Expected CYCLE, MINVALUE, MAXVALUE or CACHE after NO")
+            elif self.match_word("OWNED"):
+                self.match_word("BY")
+                if self.match_word("NONE"):
+                    owned_by = None
+                else:
+                    parts = [self.expect_identifier("sequence owner")]
+                    while self.match_symbol(TokenKind.DOT):
+                        parts.append(self.expect_identifier("sequence owner"))
+                    owned_by = ".".join(parts)
             else:
                 break
-        return ast.CreateSequenceStatement(name, start, increment, if_not_exists)
+        return ast.CreateSequenceStatement(
+            name, start, increment, if_not_exists, owned_by
+        )
 
-    def parse_create_trigger(self) -> ast.CreateTriggerStatement:
+    def parse_create_trigger(
+        self, or_replace: bool = False
+    ) -> ast.CreateTriggerStatement:
         """Parse a row-level CREATE TRIGGER statement."""
 
         if_not_exists = False
@@ -1954,12 +2499,17 @@ class Parser:
             body_sql,
             when,
             if_not_exists,
+            or_replace,
         )
 
     def parse_alter(self) -> ast.Statement:
         """Parse ALTER SEQUENCE and ALTER TABLE statements."""
 
         self.expect_keyword("ALTER")
+        if self.match_word("PROCEDURE"):
+            return self.parse_create_procedure(True)
+        if self.match_keyword("TRIGGER"):
+            return self.parse_create_trigger(True)
         if self.match_keyword("SEQUENCE"):
             name = self.parse_qualified_name()
             restart = None
@@ -2003,6 +2553,14 @@ class Parser:
                     )
                 self.match_keyword("COLUMN")
                 column = self.parse_column_spec()
+                if (
+                    not column.nullable
+                    and isinstance(column.default, ast.Literal)
+                    and column.default.value is None
+                ):
+                    raise self.error(
+                        "A NOT NULL column cannot have an explicit NULL default"
+                    )
                 return ast.AlterTableAddColumnStatement(source, column)
             if self.match_keyword("DROP"):
                 self.match_keyword("COLUMN")
@@ -2031,6 +2589,101 @@ class Parser:
             self.expect_keyword("TO")
             return ast.AlterFunctionStatement(name, self.parse_qualified_name())
         raise self.error("Unsupported ALTER target")
+
+    def parse_create_procedure(
+        self, or_replace: bool
+    ) -> ast.CreateProcedureStatement:
+        """Parse a CREATE PROCEDURE signature and optional body."""
+
+        name = self.parse_qualified_name()
+        parameters: list[ast.FunctionParameterSpec] = []
+        out_parameters: list[ast.FunctionParameterSpec] = []
+        if self.match_symbol(TokenKind.LPAREN):
+            if not self.match_symbol(TokenKind.RPAREN):
+                while True:
+                    direction = "IN"
+                    if self.match_word("INOUT"):
+                        direction = "INOUT"
+                    elif self.match_word("OUT"):
+                        direction = "OUT"
+                    else:
+                        self.match_word("IN")
+                    parameter_name = self.expect_identifier("parameter name")
+                    type_name = None
+                    if self.peek().kind in (
+                        TokenKind.IDENTIFIER,
+                        TokenKind.KEYWORD,
+                    ) and not self.peek().is_keyword("DEFAULT"):
+                        parsed_type, raw_args = self.parse_type()
+                        type_name = (
+                            parsed_type
+                            if raw_args is None
+                            else f"{parsed_type}({raw_args})"
+                        )
+                    default = None
+                    if self.match_keyword("DEFAULT"):
+                        default = self.parse_expression()
+                    spec = ast.FunctionParameterSpec(
+                        parameter_name, type_name, default
+                    )
+                    if direction in {"OUT", "INOUT"}:
+                        out_parameters.append(spec)
+                    else:
+                        parameters.append(spec)
+                    if not self.match_symbol(TokenKind.COMMA):
+                        break
+                self.expect_symbol(TokenKind.RPAREN)
+        if self.match_word("RETURNS"):
+            if self.peek().kind is TokenKind.LPAREN:
+                self.advance()
+                while not self.match_symbol(TokenKind.RPAREN):
+                    parameter_name = self.expect_identifier("output parameter")
+                    type_name, raw_args = self.parse_type()
+                    out_parameters.append(
+                        ast.FunctionParameterSpec(
+                            parameter_name,
+                            type_name
+                            if raw_args is None
+                            else f"{type_name}({raw_args})",
+                        )
+                    )
+                    if not self.match_symbol(TokenKind.COMMA):
+                        self.expect_symbol(TokenKind.RPAREN)
+                        break
+        if self.match_word("AS"):
+            pass
+        body_sql = ""
+        if self.match_keyword("BEGIN"):
+            body_start = self.peek().position
+            depth = 0
+            case_depth = 0
+            end_token = None
+            while True:
+                token = self.advance()
+                if token.kind is TokenKind.EOF:
+                    raise self.error("Unterminated procedure body")
+                if token.kind is TokenKind.KEYWORD:
+                    upper = token.text.upper()
+                    if upper == "CASE":
+                        case_depth += 1
+                    elif upper == "BEGIN":
+                        depth += 1
+                    elif upper == "END":
+                        if case_depth > 0:
+                            case_depth -= 1
+                        elif depth > 0:
+                            depth -= 1
+                        else:
+                            end_token = token
+                            break
+            body_sql = self.sql[body_start:end_token.position].strip()
+        return ast.CreateProcedureStatement(
+            name,
+            tuple(parameters),
+            tuple(out_parameters),
+            body_sql,
+            or_replace,
+        )
 
     def parse_create_function(self, or_replace: bool) -> ast.CreateFunctionStatement:
         """Parse a CREATE FUNCTION statement with a scalar body."""
@@ -2173,7 +2826,11 @@ def split_statements(sql: str, dialect: Dialect) -> list[str]:
             if word_match:
                 word = word_match.group(0).upper()
                 words.append(word)
-                if len(words) >= 2 and words[0] == "CREATE" and word in {
+                if len(words) >= 2 and words[0] in {
+                    "CREATE",
+                    "ALTER",
+                    "RECREATE",
+                } and word in {
                     "TRIGGER",
                     "PROCEDURE",
                     "FUNCTION",

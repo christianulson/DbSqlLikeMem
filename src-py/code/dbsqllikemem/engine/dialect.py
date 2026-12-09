@@ -32,6 +32,14 @@ class Dialect:
     plus_concat_null_on_null: bool = True
     supports_release_savepoint: bool = True
     release_savepoint_sql_is_noop: bool = False
+    supports_order_by_nulls: bool = True
+    supports_top: bool = False
+    supports_first: bool = False
+    supports_limit: bool = True
+    supports_on_conflict: bool = False
+    supports_on_duplicate: bool = False
+    supports_returning: bool = False
+    supports_cte_materialized: bool = False
     feature_min_versions: dict[str, tuple[int, ...]] = field(default_factory=dict)
     version: str = ""
 
@@ -66,7 +74,11 @@ class Dialect:
         minimum = self.feature_min_versions.get(feature)
         if minimum is None:
             return True
-        return self.version_tuple >= minimum
+        current = self.version_tuple
+        width = max(len(current), len(minimum))
+        return current + (0,) * (width - len(current)) >= minimum + (0,) * (
+            width - len(minimum)
+        )
 
     def require(self, feature: str, label: str | None = None) -> None:
         """Raise ``UnsupportedFeatureError`` when the version lacks a feature."""
@@ -157,6 +169,8 @@ class SqliteDialect(Dialect):
     default_schema: str = "DefaultSchema"
     schema_aliases: tuple[str, ...] = ("main",)
     pipe_concat: bool = True
+    supports_on_conflict: bool = True
+    supports_returning: bool = True
     feature_min_versions: dict[str, tuple[int, ...]] = field(default_factory=lambda: {
         "window": (3, 25),
         "update_from": (3, 33),
@@ -177,6 +191,8 @@ class MySqlDialect(Dialect):
     quote_close: str = "`"
     text_case_insensitive: bool = True
     like_case_insensitive: bool = True
+    supports_order_by_nulls: bool = False
+    supports_on_duplicate: bool = True
     feature_min_versions: dict[str, tuple[int, ...]] = field(default_factory=lambda: {
         "cte": (8, 0),
         "window": (8, 0),
@@ -189,6 +205,7 @@ class MariaDbDialect(MySqlDialect):
 
     name: str = "mariadb"
     versions: tuple[str, ...] = ("10.3", "10.5", "10.6", "10.8", "11.0")
+    supports_returning: bool = True
     feature_min_versions: dict[str, tuple[int, ...]] = field(default_factory=lambda: {
         "cte": (10, 2),
         "window": (10, 2),
@@ -207,6 +224,9 @@ class PostgreSqlDialect(Dialect):
     schema_aliases: tuple[str, ...] = ("DefaultSchema",)
     like_case_insensitive: bool = False
     pipe_concat: bool = True
+    supports_on_conflict: bool = True
+    supports_returning: bool = True
+    supports_cte_materialized: bool = True
     feature_min_versions: dict[str, tuple[int, ...]] = field(default_factory=lambda: {
         "on_conflict": (9, 0),
         "materialized": (9, 3),
@@ -225,6 +245,9 @@ class SqlServerDialect(Dialect):
     schema_aliases: tuple[str, ...] = ("DefaultSchema",)
     quote_open: str = "["
     quote_close: str = "]"
+    supports_order_by_nulls: bool = False
+    supports_top: bool = True
+    supports_limit: bool = False
     text_case_insensitive: bool = True
     plus_concat: bool = True
     supports_release_savepoint: bool = False
@@ -265,6 +288,8 @@ class OracleDialect(Dialect):
     schema_aliases: tuple[str, ...] = ("DefaultSchema",)
     like_case_insensitive: bool = False
     pipe_concat: bool = True
+    supports_limit: bool = False
+    supports_release_savepoint: bool = False
 
 
 @dataclass
@@ -275,6 +300,9 @@ class FirebirdDialect(Dialect):
     versions: tuple[str, ...] = ("2.1", "2.5", "3.0", "4.0", "5.0")
     schema_aliases: tuple[str, ...] = ("DefaultSchema",)
     pipe_concat: bool = True
+    supports_first: bool = True
+    supports_limit: bool = False
+    supports_returning: bool = True
     feature_min_versions: dict[str, tuple[int, ...]] = field(default_factory=lambda: {
         "execute_block": (1, 5),
         "merge": (2, 1),
@@ -290,6 +318,7 @@ class Db2Dialect(Dialect):
     versions: tuple[str, ...] = ("8", "9", "10", "11")
     schema_aliases: tuple[str, ...] = ("DefaultSchema",)
     pipe_concat: bool = True
+    supports_limit: bool = False
     feature_min_versions: dict[str, tuple[int, ...]] = field(default_factory=lambda: {
         "merge": (9,),
         "cte": (8,),

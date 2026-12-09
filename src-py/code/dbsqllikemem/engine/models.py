@@ -121,6 +121,7 @@ class IndexDef:
     columns: tuple[int, ...]
     column_names: tuple[str, ...]
     unique: bool = False
+    expressions: tuple[object, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -690,6 +691,7 @@ class TableMock:
         columns: Sequence[str],
         *,
         unique: bool = False,
+        expressions: Sequence[object] = (),
     ) -> IndexDef:
         """Register an index; unique indexes also enforce uniqueness."""
 
@@ -706,9 +708,10 @@ class TableMock:
             tuple(column.ordinal for column in resolved),
             tuple(column.name for column in resolved),
             unique,
+            tuple(expressions),
         )
         self.indexes.append(index)
-        if unique:
+        if unique and resolved:
             self.add_unique(columns, name=normalized)
         return index
 
@@ -752,6 +755,7 @@ class TableMock:
         *,
         when: object | None = None,
         if_not_exists: bool = False,
+        or_replace: bool = False,
     ) -> TriggerDef:
         """Attach a trigger definition to this table."""
 
@@ -761,11 +765,13 @@ class TableMock:
         if existing is not None:
             if if_not_exists:
                 return existing
-            raise self.database.error(
-                errors.ProgrammingError,
-                f"O trigger '{normalized}' já existe.",
-                None,
-            )
+            if not or_replace:
+                raise self.database.error(
+                    errors.ProgrammingError,
+                    f"O trigger '{normalized}' já existe.",
+                    None,
+                )
+            self.triggers.remove(existing)
         trigger = TriggerDef(
             normalized,
             timing.upper(),
@@ -1539,6 +1545,20 @@ class DatabaseMock:
                 code=errors.CODE_PROCEDURE_NOT_FOUND,
             )
         return procedure
+
+    def drop_procedure(self, name: str, *, if_exists: bool = False) -> None:
+        """Remove a registered procedure by name."""
+
+        key = identifier_key(name.split(".")[-1])
+        if key not in self._procedures:
+            if if_exists:
+                return
+            raise errors.TableNotFoundError(
+                f"PROCEDURE {normalize_identifier(name)} does not exist",
+                provider=self.provider,
+                code=errors.CODE_PROCEDURE_NOT_FOUND,
+            )
+        del self._procedures[key]
 
     def add_function(self, definition: object) -> object:
         """Register a stored scalar function by name."""

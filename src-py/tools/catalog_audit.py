@@ -67,6 +67,7 @@ _REGISTRATION = re.compile(
     re.IGNORECASE,
 )
 _QUOTED = re.compile(r'"([A-Z][A-Z0-9_]{1,35})"')
+_ATTRIBUTE = re.compile(r'\[ScalarFunction\(\s*"([A-Z][A-Z0-9_]{1,35})"')
 _BUILTINS = {
     "ABS",
     "CEIL",
@@ -81,6 +82,23 @@ _BUILTINS = {
     "CURRENT_USER",
     "SESSION_USER",
     "SYSTEM_USER",
+    "CURRVAL",
+    "NEXTVAL",
+    "LASTVAL",
+    "SETVAL",
+    "PARSE",
+    "TRY_PARSE",
+    "CHARACTER_LENGTH",
+    "CHAR_LENGTH",
+    "UCASE",
+    "ROWCOUNT",
+    "ROWCOUNT_BIG",
+    "CHANGES",
+    "TRUNC",
+    "NVL",
+    "NVL2",
+    "IFNULL",
+    "ISNULL",
     "CURRENT_DATABASE",
     "CURRENT_SCHEMA",
     "CURDATE",
@@ -154,12 +172,13 @@ def extract_csharp_functions(root: Path) -> set[str]:
     candidates += list(root.glob("DbSqlLikeMem.*/*ScalarFunctionRegistry.cs"))
     for path in candidates:
         text = path.read_text(encoding="utf-8", errors="ignore")
-        for line in text.splitlines():
-            if not _REGISTRATION.search(line):
-                continue
-            for name in _QUOTED.findall(line):
+        for registration in _REGISTRATION.finditer(text):
+            for name in _QUOTED.findall(registration.group(0)):
                 if name not in TYPE_NAMES:
                     names.add(name)
+        for name in _ATTRIBUTE.findall(text):
+            if name not in TYPE_NAMES:
+                names.add(name)
     return names
 
 
@@ -217,6 +236,7 @@ def native_catalog() -> set[str]:
         "SCHEMA_NAME",
         "SERVERPROPERTY",
         "SESSIONPROPERTY",
+        "ORIGINAL_DB_NAME",
         "ORIGINAL_LOGIN",
         "USER",
         "VERSION",

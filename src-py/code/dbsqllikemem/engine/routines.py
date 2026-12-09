@@ -64,6 +64,7 @@ class ProcedureDef:
     optional_in: tuple[ProcedureParameter, ...] = ()
     out_params: tuple[ProcedureParameter, ...] = ()
     return_param: ProcedureParameter | None = None
+    body_sql: str = ""
 
     def __post_init__(self) -> None:
         for attribute in ("required_in", "optional_in", "out_params"):
@@ -248,7 +249,10 @@ def execute_definition(
                 1414,
                 provider=provider,
             )
-        defaults.setdefault(position, _OUTPUT_DEFAULTS.get(expected.value_type, ""))
+        if argument.direction is ParameterDirection.OUTPUT or (
+            provider == "sqlite" and argument.direction == ParameterDirection.INPUT
+        ):
+            defaults.setdefault(position, _OUTPUT_DEFAULTS.get(expected.value_type, ""))
 
     values = [argument.value for argument in arguments]
     for position, value in defaults.items():

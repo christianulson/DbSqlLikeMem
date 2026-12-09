@@ -23,6 +23,18 @@ class Error(Exception):
 class InterfaceError(Error):
     """Report a misuse of the DB-API surface."""
 
+    def __init__(
+        self,
+        *args: object,
+        provider: str | None = None,
+        code: int | None = None,
+        sql_state: str | None = None,
+    ) -> None:
+        super().__init__(*args)
+        self.provider = provider or "generic"
+        self.code = code
+        self.sql_state = sql_state
+
 
 class DatabaseError(Error):
     """Base class for errors produced by the database engine."""

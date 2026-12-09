@@ -8,11 +8,12 @@ engine. Transactions use whole-database snapshots, matching the C# mock.
 from __future__ import annotations
 
 from contextlib import contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from enum import StrEnum
 from time import perf_counter
 from types import TracebackType
 from typing import Iterable, Iterator, Mapping, Sequence
+from uuid import uuid4
 
 from . import errors
 from . import ast
@@ -75,6 +76,7 @@ class ExecutionPlan:
     warnings: tuple[str, ...] = ()
     recommendations: tuple[str, ...] = ()
     partitions_read: tuple[str, ...] = ()
+    correlation_id: str = field(default_factory=lambda: uuid4().hex)
 
     @property
     def actual_rows(self) -> int:
@@ -88,6 +90,137 @@ class ExecutionPlan:
 
         return 0.0 if self.elapsed_ms <= 0 else self.actual_rows / self.elapsed_ms
 
+    @property
+    def metadata_version(self) -> int:
+        """Return the stable plan metadata version."""
+
+        return 1
+
+    @property
+    def risk_score(self) -> int:
+        """Return the capped risk score derived from plan warnings."""
+
+        return min(100, 30 * len(self.warnings))
+
+    @property
+    def quality_grade(self) -> str:
+        """Return the A-D quality grade from risk score and elapsed time."""
+
+        risk = self.risk_score
+        base = 0 if risk <= 20 else 1 if risk <= 50 else 2 if risk <= 80 else 3
+        penalty = 0 if self.elapsed_ms <= 5 else 1 if self.elapsed_ms <= 30 else 2
+        grade = min(3, base + penalty)
+        return ("A", "B", "C", "D")[grade]
+
+    @property
+    def noise_score(self) -> int:
+        """Return the duplicate-signal noise score."""
+
+        return 0
+
+    @property
+    def primary_warning(self) -> str | None:
+        """Return the first warning, when present."""
+
+        return self.warnings[0] if self.warnings else None
+
+    @property
+    def warning_summary(self) -> str:
+        """Return a deterministic warning summary."""
+
+        return ", ".join(self.warnings)
+
+    @property
+    def recommendation_summary(self) -> str:
+        """Return a deterministic recommendation summary."""
+
+        return ", ".join(self.recommendations)
+
+    @property
+    def top_actions(self) -> tuple[str, ...]:
+        """Return the highest-priority recommendations."""
+
+        return tuple(self.recommendations[:3])
+
+    @property
+    def performance_band(self) -> str:
+        """Return the Fast/Moderate/Slow band derived from elapsed time."""
+
+        if self.elapsed_ms <= 5:
+            return "Fast"
+        if self.elapsed_ms <= 30:
+            return "Moderate"
+        return "Slow"
+
+    @property
+    def flags(self) -> str:
+        """Return the parseable plan flag summary."""
+
+        return (
+            f"hasWarnings:{str(bool(self.warnings)).lower()};"
+            f"hasIndexRecommendations:{str(bool(self.recommendations)).lower()}"
+        )
+
+    @property
+    def primary_cause_group(self) -> str | None:
+        """Return the cause group mapped from the primary warning."""
+
+        warning = self.primary_warning
+        if warning is None:
+            return None
+        return {
+            "SORT_WITHOUT_LIMIT": "SortWithoutLimit",
+            "SELECT_STAR": "ProjectionShape",
+            "TABLE_SCAN": "MissingFilter",
+            "UNBOUNDED_MUTATION": "UnboundedMutation",
+            "INSERT_WITHOUT_SOURCE": "InsertShape",
+        }.get(warning, warning)
+
+    def delta_from(self, previous: "ExecutionPlan") -> str:
+        """Return the risk and elapsed-time delta against a previous plan."""
+
+        return (
+            f"riskDelta:{self.risk_score - previous.risk_score:+d};"
+            f"elapsedMsDelta:{self.elapsed_ms - previous.elapsed_ms:+g}"
+        )
+
+    def format_text(self, locale: str = "en") -> str:
+        """Render the plan using stable C# metadata line labels."""
+
+        labels = _PLAN_LABELS.get(locale, _PLAN_LABELS["en"])
+        lines = [
+            f"- {labels['input_tables']}: {', '.join(self.input_tables)}",
+            f"- {labels['estimated_rows']}: {self.estimated_rows_read}",
+            f"- {labels['actual_rows']}: {self.actual_rows}",
+            f"- {labels['selectivity']}: {self.selectivity_pct:.2f}",
+            f"- {labels['rows_per_ms']}: {self.rows_per_ms:.2f}",
+            f"- {labels['elapsed_ms']}: {self.elapsed_ms:g}",
+            f"- {labels['metadata_version']}: 1",
+            f"- {labels['correlation_id']}: {self.correlation_id}",
+            f"- {labels['flags']}: {self.flags}",
+            f"- {labels['performance_band']}: {self.performance_band}",
+        ]
+        if self.warnings:
+            lines.extend(
+                (
+                    f"- {labels['risk_score']}: {self.risk_score}",
+                    f"- {labels['quality_grade']}: {self.quality_grade}",
+                    f"- {labels['warning_summary']}: {self.warning_summary}",
+                    f"- {labels['primary_warning']}: {self.primary_warning}",
+                    f"- {labels['primary_cause_group']}: {self.primary_cause_group}",
+                )
+            )
+        if self.top_actions:
+            lines.append(
+                f"- {labels['top_actions']}: {';'.join(self.top_actions)}"
+            )
+        return "\n".join(lines)
+
+    def __str__(self) -> str:
+        """Return the formatted plan text."""
+
+        return self.format_text()
+
 
 _COLUMN_TYPES = {
     int: "INTEGER",
@@ -95,6 +228,117 @@ _COLUMN_TYPES = {
     str: "TEXT",
     bytes: "BLOB",
     bool: "BOOLEAN",
+}
+
+_PLAN_LABELS = {
+    "en": {
+        "input_tables": "InputTables",
+        "estimated_rows": "EstimatedRowsRead",
+        "actual_rows": "ActualRows",
+        "selectivity": "SelectivityPct",
+        "rows_per_ms": "RowsPerMs",
+        "elapsed_ms": "ElapsedMs",
+        "metadata_version": "PlanMetadataVersion",
+        "correlation_id": "PlanCorrelationId",
+        "flags": "PlanFlags",
+        "performance_band": "PlanPerformanceBand",
+        "risk_score": "PlanRiskScore",
+        "quality_grade": "PlanQualityGrade",
+        "warning_summary": "PlanWarningSummary",
+        "primary_warning": "PlanPrimaryWarning",
+        "primary_cause_group": "PlanPrimaryCauseGroup",
+        "top_actions": "PlanTopActions",
+    },
+    "pt": {
+        "input_tables": "TabelasEntrada",
+        "estimated_rows": "LinhasEstimadasLidas",
+        "actual_rows": "LinhasReais",
+        "selectivity": "SeletividadePct",
+        "rows_per_ms": "LinhasPorMs",
+        "elapsed_ms": "TempoMs",
+        "metadata_version": "VersaoMetadadosPlano",
+        "correlation_id": "IdCorrelacaoPlano",
+        "flags": "FlagsPlano",
+        "performance_band": "BandaDesempenhoPlano",
+        "risk_score": "ScoreRiscoPlano",
+        "quality_grade": "NotaQualidadePlano",
+        "warning_summary": "ResumoAlertasPlano",
+        "primary_warning": "AlertaPrimarioPlano",
+        "primary_cause_group": "GrupoCausaPrimariaPlano",
+        "top_actions": "AcoesPrioritariasPlano",
+    },
+    "es": {
+        "input_tables": "TablasEntrada",
+        "estimated_rows": "FilasEstimadasLeidas",
+        "actual_rows": "FilasReales",
+        "selectivity": "SelectividadPct",
+        "rows_per_ms": "FilasPorMs",
+        "elapsed_ms": "TiempoMs",
+        "metadata_version": "VersionMetadatosPlan",
+        "correlation_id": "IdCorrelacionPlan",
+        "flags": "FlagsPlan",
+        "performance_band": "BandaRendimientoPlan",
+        "risk_score": "PuntuacionRiesgoPlan",
+        "quality_grade": "NotaCalidadPlan",
+        "warning_summary": "ResumenAlertasPlan",
+        "primary_warning": "AlertaPrimariaPlan",
+        "primary_cause_group": "GrupoCausaPrimariaPlan",
+        "top_actions": "AccionesPrioritariasPlan",
+    },
+    "fr": {
+        "input_tables": "TablesEntree",
+        "estimated_rows": "LignesEstimeesLues",
+        "actual_rows": "LignesReelles",
+        "selectivity": "SelectivitePct",
+        "rows_per_ms": "LignesParMs",
+        "elapsed_ms": "TempsMs",
+        "metadata_version": "VersionMetadonneesPlan",
+        "correlation_id": "IdCorrelationPlan",
+        "flags": "IndicateursPlan",
+        "performance_band": "BandePerformancePlan",
+        "risk_score": "ScoreRisquePlan",
+        "quality_grade": "NoteQualitePlan",
+        "warning_summary": "ResumeAlertesPlan",
+        "primary_warning": "AlertePrimairePlan",
+        "primary_cause_group": "GroupeCausePrimairePlan",
+        "top_actions": "ActionsPrioritairesPlan",
+    },
+    "it": {
+        "input_tables": "TabelleIngresso",
+        "estimated_rows": "RigheStimateLette",
+        "actual_rows": "RigheReali",
+        "selectivity": "SelettivitaPct",
+        "rows_per_ms": "RighePerMs",
+        "elapsed_ms": "TempoMs",
+        "metadata_version": "VersioneMetadatiPiano",
+        "correlation_id": "IdCorrelazionePiano",
+        "flags": "FlagPiano",
+        "performance_band": "BandaPrestazioniPiano",
+        "risk_score": "PunteggioRischioPiano",
+        "quality_grade": "VotoQualitaPiano",
+        "warning_summary": "RiepilogoAvvisiPiano",
+        "primary_warning": "AvvisoPrimarioPiano",
+        "primary_cause_group": "GruppoCausaPrimariaPiano",
+        "top_actions": "AzioniPrioritariePiano",
+    },
+    "de": {
+        "input_tables": "Eingabetabellen",
+        "estimated_rows": "GeschaetzteGeleseneZeilen",
+        "actual_rows": "TatsaechlicheZeilen",
+        "selectivity": "SelektivitaetPct",
+        "rows_per_ms": "ZeilenProMs",
+        "elapsed_ms": "ZeitMs",
+        "metadata_version": "PlanMetadatenVersion",
+        "correlation_id": "PlanKorrelationsId",
+        "flags": "PlanFlags",
+        "performance_band": "PlanLeistungsband",
+        "risk_score": "PlanRisikoScore",
+        "quality_grade": "PlanQualitaetsNote",
+        "warning_summary": "PlanWarnungsZusammenfassung",
+        "primary_warning": "PlanPrimaerWarnung",
+        "primary_cause_group": "PlanPrimaereUrsachengruppe",
+        "top_actions": "PlanTopAktionen",
+    },
 }
 
 
@@ -625,6 +869,8 @@ class NativeConnection:
         """Capture a named savepoint inside the active transaction."""
 
         self._ensure_transaction()
+        if not name or not name.strip():
+            raise ValueError("savepointName cannot be blank")
         key = name.casefold()
         self._savepoints[key] = self._database.database.snapshot()
 
@@ -632,6 +878,8 @@ class NativeConnection:
         """Restore a named savepoint without releasing it."""
 
         self._ensure_transaction()
+        if not name or not name.strip():
+            raise ValueError("savepointName cannot be blank")
         key = name.casefold()
         snapshot = self._savepoints.get(key)
         if snapshot is None:
@@ -642,6 +890,8 @@ class NativeConnection:
         """Release a named savepoint."""
 
         self._ensure_transaction()
+        if not name or not name.strip():
+            raise ValueError("savepointName cannot be blank")
         if not self._database.dialect.supports_release_savepoint:
             raise errors.NotSupportedError(
                 "RELEASE SAVEPOINT is not supported",

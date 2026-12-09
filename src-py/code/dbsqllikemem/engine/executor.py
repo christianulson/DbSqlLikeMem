@@ -7,8 +7,8 @@ nullability, primary key, then row publication.
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
-from datetime import date, datetime, time
+from dataclasses import dataclass, field, replace
+from datetime import date, datetime, time, timezone
 from decimal import Decimal
 from functools import cmp_to_key
 import json
@@ -34,7 +34,14 @@ from .db_types import (
 )
 from .dialect import Dialect
 from .models import ColumnDef, DatabaseMock, PartitionDef, SchemaMock, TableMock, identifier_key, normalize_identifier
-from .routines import FunctionDef, FunctionParameter, ProcedureDef, ProcedureResult, execute_definition
+from .routines import (
+    FunctionDef,
+    FunctionParameter,
+    ProcedureDef,
+    ProcedureParameter,
+    ProcedureResult,
+    execute_definition,
+)
 from .procedural import execute_procedural_block
 from .parser import parse, split_statements
 
@@ -42,6 +49,7 @@ from .parser import parse, split_statements
 AGGREGATE_FUNCTIONS = frozenset(
     {
         "COUNT",
+        "COUNT_BIG",
         "SUM",
         "AVG",
         "MIN",
@@ -64,6 +72,11 @@ AGGREGATE_FUNCTIONS = frozenset(
         "BIT_XOR",
         "BOOL_AND",
         "BOOL_OR",
+        "EVERY",
+        "CV",
+        "GROUP_ID",
+        "GROUPING",
+        "GROUPING_ID",
         "ANY_VALUE",
         "MEDIAN",
         "CORR",
@@ -89,6 +102,7 @@ AGGREGATE_FUNCTIONS = frozenset(
         "PERCENTILE_CONT",
         "PERCENTILE_DISC",
         "CHECKSUM_AGG",
+        "XMLAGG",
     }
 )
 _UNKNOWN = object()
@@ -245,14 +259,23 @@ class Scope:
 class GroupScope:
     """Resolve grouped rows and aggregate functions."""
 
-    def __init__(self, executor: "Executor", rows: Sequence[Scope]) -> None:
+    def __init__(
+        self,
+        executor: "Executor",
+        rows: Sequence[Scope],
+        grouping_missing: frozenset[str] = frozenset(),
+    ) -> None:
         self.executor = executor
         self.rows = tuple(rows)
         self.first = self.rows[0] if self.rows else None
+        self.grouping_missing = grouping_missing
 
     def resolve_column(self, qualifier: str | None, name: str) -> tuple[object, ColumnDef]:
         if self.first is None:
             raise errors.ProgrammingError(f"A coluna '{name}' não existe em um grupo vazio")
+        if qualifier is None and identifier_key(name) in self.grouping_missing:
+            _, column = self.first.resolve_column(qualifier, name)
+            return None, column
         return self.first.resolve_column(qualifier, name)
 
     def resolve(self, qualifier: str | None, name: str) -> object:
@@ -265,7 +288,27 @@ class GroupScope:
         """Evaluate an aggregate function over the group rows."""
 
         upper = name.upper()
-        if upper == "COUNT" and len(args) == 1 and isinstance(args[0], ast.Star):
+        if upper == "GROUPING":
+            if args and isinstance(args[0], ast.ColumnRef):
+                return (
+                    1
+                    if identifier_key(args[0].name) in self.grouping_missing
+                    else 0
+                )
+            return 0
+        if upper == "GROUPING_ID":
+            value = 0
+            for argument in args:
+                value <<= 1
+                if (
+                    isinstance(argument, ast.ColumnRef)
+                    and identifier_key(argument.name) in self.grouping_missing
+                ):
+                    value |= 1
+            return value
+        if upper == "GROUP_ID":
+            return 0
+        if upper in {"COUNT", "COUNT_BIG"} and len(args) == 1 and isinstance(args[0], ast.Star):
             return len(self.rows)
 
         correlation_names = {
@@ -298,7 +341,7 @@ class GroupScope:
                 return None
             return covariance / math.sqrt(variance_x * variance_y)
 
-        if upper.startswith("STATS_"):
+        if upper.startswith("STATS_") or upper == "XMLAGG":
             return None
         if upper.startswith("REGR_"):
             if len(args) < 2:
@@ -494,16 +537,7 @@ class GroupScope:
                 return None
             total = 0
             for value in collected:
-                if isinstance(value, bool):
-                    component = 1 if value else 0
-                elif isinstance(value, int):
-                    component = value
-                elif isinstance(value, float):
-                    component = int(value)
-                else:
-                    component = 17
-                    for char in self.executor._text(value):
-                        component = (component * 31 + ord(char)) & 0xFFFFFFFF
+                component = provider_functions._checksum_component(value, False)
                 total = (total + component) & 0xFFFFFFFF
             return total - 0x100000000 if total >= 0x80000000 else total
 
@@ -518,7 +552,7 @@ class GroupScope:
         if distinct:
             values = _distinct_values(values, self.executor.dialect.text_case_insensitive)
 
-        if upper == "COUNT":
+        if upper in {"COUNT", "COUNT_BIG"}:
             return len(values)
         if upper in {"SUM", "TOTAL"}:
             if not values:
@@ -556,6 +590,7 @@ class GroupScope:
             if not numbers:
                 return None
             sample = upper in {
+                "STDEV",
                 "STDDEV_SAMP",
                 "VAR",
                 "VAR_SAMP",
@@ -581,12 +616,21 @@ class GroupScope:
                 else:
                     result ^= int(value)
             return result
-        if upper in {"BOOL_AND", "BOOL_OR"}:
+        if upper in {"BOOL_AND", "BOOL_OR", "EVERY"}:
             if not values:
                 return None
-            return all(truthy(value) for value in values) if upper == "BOOL_AND" else any(
+            return all(truthy(value) for value in values) if upper in {"BOOL_AND", "EVERY"} else any(
                 truthy(value) for value in values
             )
+        if upper == "CV":
+            numbers = [float(value) for value in values]
+            if not numbers:
+                return None
+            mean = sum(numbers) / len(numbers)
+            if abs(mean) <= 1e-12 * max(1.0, abs(mean)):
+                return None
+            variance = sum((value - mean) ** 2 for value in numbers) / len(numbers)
+            return math.sqrt(variance) / mean
         if upper == "ANY_VALUE":
             return values[0] if values else None
         if upper == "MEDIAN":
@@ -650,6 +694,7 @@ class Executor:
         self.session: object | None = None
         self.dialect = dialect
         self.last_rowcount = 0
+        self.last_found_rows = 0
         self.current_query_text: str | None = None
         self.last_sequence_value: int | None = None
         self.last_insert_id: int | None = None
@@ -675,6 +720,21 @@ class Executor:
         """Execute one statement and return its result."""
 
         self.parameters = () if parameters is None else parameters
+        if (
+            isinstance(
+                statement,
+                (ast.InsertStatement, ast.UpdateStatement, ast.DeleteStatement),
+            )
+            and statement.ctes
+        ):
+            previous = self._cte_scope
+            merged = dict(previous)
+            merged.update(self._build_ctes(statement.ctes))
+            self._cte_scope = merged
+            try:
+                return self.execute(replace(statement, ctes=()), parameters)
+            finally:
+                self._cte_scope = previous
         if isinstance(statement, ast.SelectStatement):
             return self.execute_select(statement)
         if isinstance(statement, ast.UnionStatement):
@@ -696,6 +756,144 @@ class Executor:
             return self.execute(parse(sql, self.dialect))
         if isinstance(statement, ast.PragmaStatement):
             name = statement.name.casefold()
+            if name == "index_list" and statement.argument:
+                try:
+                    table = self.database.get_table(
+                        statement.argument, schema=statement.schema
+                    )
+                except errors.TableNotFoundError:
+                    return ResultSet(rowcount=0)
+                rows = [
+                    (
+                        index,
+                        item.name,
+                        1 if item.unique else 0,
+                        "c",
+                        0,
+                    )
+                    for index, item in enumerate(table.indexes)
+                ]
+                return ResultSet(
+                    columns=(
+                        ColumnInfo("seq", DbType.INT32),
+                        ColumnInfo("name", DbType.STRING, 255),
+                        ColumnInfo("unique", DbType.INT32),
+                        ColumnInfo("origin", DbType.STRING, 10),
+                        ColumnInfo("partial", DbType.INT32),
+                    ),
+                    rows=rows,
+                    rowcount=len(rows),
+                )
+            if name == "index_info" and statement.argument:
+                for schema in self.database.schemas:
+                    for table in schema.tables:
+                        for item in table.indexes:
+                            if identifier_key(item.name) != identifier_key(
+                                statement.argument
+                            ):
+                                continue
+                            rows = [
+                                (seq, ordinal, column_name)
+                                for seq, (ordinal, column_name) in enumerate(
+                                    zip(item.columns, item.column_names)
+                                )
+                            ]
+                            return ResultSet(
+                                columns=(
+                                    ColumnInfo("seqno", DbType.INT32),
+                                    ColumnInfo("cid", DbType.INT32),
+                                    ColumnInfo("name", DbType.STRING, 255),
+                                ),
+                                rows=rows,
+                                rowcount=len(rows),
+                            )
+                return ResultSet(rowcount=0)
+            if name == "foreign_key_list" and statement.argument:
+                try:
+                    table = self.database.get_table(
+                        statement.argument, schema=statement.schema
+                    )
+                except errors.TableNotFoundError:
+                    return ResultSet(rowcount=0)
+                rows = []
+                for key_index, key in enumerate(table.foreign_keys):
+                    for seq, column_name in enumerate(key.column_names):
+                        target = (
+                            key.referenced_columns[seq]
+                            if seq < len(key.referenced_columns)
+                            else None
+                        )
+                        rows.append(
+                            (
+                                key_index,
+                                seq,
+                                key.referenced_table,
+                                column_name,
+                                target,
+                                key.on_update,
+                                key.on_delete,
+                                "NONE",
+                            )
+                        )
+                return ResultSet(
+                    columns=(
+                        ColumnInfo("id", DbType.INT32),
+                        ColumnInfo("seq", DbType.INT32),
+                        ColumnInfo("table", DbType.STRING, 255),
+                        ColumnInfo("from", DbType.STRING, 255),
+                        ColumnInfo("to", DbType.STRING, 255),
+                        ColumnInfo("on_update", DbType.STRING, 30),
+                        ColumnInfo("on_delete", DbType.STRING, 30),
+                        ColumnInfo("match", DbType.STRING, 10),
+                    ),
+                    rows=rows,
+                    rowcount=len(rows),
+                )
+            if name == "database_list":
+                return ResultSet(
+                    columns=(
+                        ColumnInfo("seq", DbType.INT32),
+                        ColumnInfo("name", DbType.STRING, 255),
+                        ColumnInfo("file", DbType.STRING, 255),
+                    ),
+                    rows=[(0, "main", "")],
+                    rowcount=1,
+                )
+            if name in {"table_info", "table_xinfo"} and statement.argument:
+                try:
+                    table = self.database.get_table(
+                        statement.argument, schema=statement.schema
+                    )
+                except errors.TableNotFoundError:
+                    return ResultSet(rowcount=0)
+                primary_keys = {column.ordinal for column in table.primary_key}
+                rows = [
+                    (
+                        column.ordinal,
+                        column.name,
+                        _pragma_type_name(column),
+                        0 if column.nullable else 1,
+                        None,
+                        1 if column.ordinal in primary_keys else 0,
+                    )
+                    for column in table.columns
+                ]
+                columns = (
+                    ColumnInfo("cid", DbType.INT32),
+                    ColumnInfo("name", DbType.STRING, 255),
+                    ColumnInfo("type", DbType.STRING, 255),
+                    ColumnInfo("notnull", DbType.INT32),
+                    ColumnInfo("dflt_value", DbType.STRING, 255),
+                    ColumnInfo("pk", DbType.INT32),
+                )
+                if name == "table_xinfo":
+                    rows = [(*row, 0) for row in rows]
+                    columns = columns + (ColumnInfo("hidden", DbType.INT32),)
+                return ResultSet(
+                    columns=columns,
+                    rows=rows,
+                    rowcount=len(rows),
+                )
             if statement.value is None and name in {"foreign_keys", "recursive_triggers"}:
                 return ResultSet(
                     columns=(ColumnInfo(statement.name, DbType.INT32),),
@@ -725,12 +923,16 @@ class Executor:
             return self.execute_drop_view(statement)
         if isinstance(statement, ast.CreateIndexStatement):
             return self.execute_create_index(statement)
+        if isinstance(statement, ast.CreateProcedureStatement):
+            return self.execute_create_procedure(statement)
         if isinstance(statement, ast.CreateFunctionStatement):
             return self.execute_create_function(statement)
         if isinstance(statement, ast.CreateTriggerStatement):
             return self.execute_create_trigger(statement)
         if isinstance(statement, ast.DropFunctionStatement):
             return self.execute_drop_function(statement)
+        if isinstance(statement, ast.DropProcedureStatement):
+            return self.execute_drop_procedure(statement)
         if isinstance(statement, ast.DropTriggerStatement):
             return self.execute_drop_trigger(statement)
         if isinstance(statement, ast.DropIndexStatement):
@@ -781,7 +983,7 @@ class Executor:
         if statement.where is not None:
             scopes = [scope for scope in scopes if truthy(self.evaluate(statement.where, scope))]
 
-        aggregate = bool(statement.group_by) or any(
+        aggregate = bool(statement.group_by or statement.grouping_sets) or any(
             _contains_aggregate(item.expr) for item in statement.items
         ) or (statement.having is not None and _contains_aggregate(statement.having)) or any(
             _contains_aggregate(item.expr) for item in statement.order_by
@@ -801,7 +1003,35 @@ class Executor:
             )
         if aggregate:
             groups: list[GroupScope] = []
-            if statement.group_by:
+            if statement.grouping_sets:
+                all_keys = {
+                    identifier_key(expr.name)
+                    if isinstance(expr, ast.ColumnRef)
+                    else repr(expr)
+                    for expr in statement.group_by
+                }
+                for grouping_set in statement.grouping_sets:
+                    buckets: dict[tuple[object, ...], list[Scope]] = {}
+                    for scope in scopes:
+                        key = tuple(
+                            self.evaluate(expr, scope) if expr in grouping_set else None
+                            for expr in statement.group_by
+                        )
+                        buckets.setdefault(
+                            _group_key(key, self.dialect.text_case_insensitive), []
+                        ).append(scope)
+                    set_keys = {
+                        identifier_key(expr.name)
+                        if isinstance(expr, ast.ColumnRef)
+                        else repr(expr)
+                        for expr in grouping_set
+                    }
+                    missing = frozenset(all_keys - set_keys)
+                    groups.extend(
+                        GroupScope(self, rows, missing)
+                        for rows in buckets.values()
+                    )
+            elif statement.group_by:
                 buckets: dict[tuple[object, ...], list[Scope]] = {}
                 for scope in scopes:
                     key = tuple(self.evaluate(expr, scope) for expr in statement.group_by)
@@ -837,6 +1067,35 @@ class Executor:
                 self._window_scopes = previous_window
                 self._current_row_index = 0
 
+        if columns is None:
+            shape_sources: list[RowSource] = []
+            if statement.source is not None:
+                source_table = self._resolve_source(statement.source)
+                shape_sources.append(
+                    RowSource(
+                        source_table,
+                        statement.source.effective_name,
+                        None,
+                    )
+                )
+                for join in statement.joins:
+                    join_table = self._resolve_source(join.source)
+                    shape_sources.append(
+                        RowSource(
+                            join_table,
+                            join.source.effective_name,
+                            None,
+                        )
+                    )
+            try:
+                _, _, shape_infos = self._project(
+                    statement.items,
+                    Scope(tuple(shape_sources), outer=self._outer_scope),
+                )
+                columns = shape_infos
+            except Exception:
+                columns = None
+
         if statement.distinct:
             seen: set[object] = set()
             unique: list[tuple[tuple[object, ...], object, dict[str, object]]] = []
@@ -851,12 +1110,50 @@ class Executor:
         if statement.order_by:
             projected = self._order(projected, statement.order_by)
 
+        if statement.distinct_on:
+            seen_on: set[object] = set()
+            unique_on: list[tuple[tuple[object, ...], object, dict[str, object]]] = []
+            for item in projected:
+                key = _group_key(
+                    tuple(
+                        self.evaluate(expression, item[1])
+                        for expression in statement.distinct_on
+                    ),
+                    self.dialect.text_case_insensitive,
+                )
+                if key in seen_on:
+                    continue
+                seen_on.add(key)
+                unique_on.append(item)
+            projected = unique_on
+
         offset = self._constant_int(statement.offset, "OFFSET") if statement.offset is not None else 0
         limit = self._constant_int(statement.limit, "LIMIT") if statement.limit is not None else None
+        found_rows = len(projected)
         if offset:
             projected = projected[offset:]
         if limit is not None:
             projected = projected[: max(0, limit)]
+        self.last_found_rows = (
+            found_rows if statement.calc_found_rows else len(projected)
+        )
+
+        if statement.into is not None:
+            result = ResultSet(
+                columns=columns or (),
+                rows=[item[0] for item in projected],
+                rowcount=len(projected),
+            )
+            schema = self.database.get_schema(statement.into.schema)
+            if schema.try_get_table(statement.into.name) is not None:
+                raise errors.ProgrammingError(
+                    errors.table_already_exists(statement.into.name),
+                    provider=self.dialect.name,
+                    code=None,
+                )
+            table = schema.add_table(statement.into.name)
+            self._populate_table_from_result(table, result)
+            return ResultSet(rowcount=len(result.rows))
 
         if statement.for_json:
             names = [column.name for column in columns or ()]
@@ -1148,13 +1445,24 @@ class Executor:
         ]
 
         for join in statement.joins:
-            right_table = self._resolve_source(join.source)
+            correlated = isinstance(
+                join.source,
+                (ast.TableFunctionSource, ast.DerivedTableSource),
+            )
+            cached_right = None if correlated else self._resolve_source(join.source)
             right_alias = join.source.effective_name
-            right_rows = list(right_table.rows)
             output: list[Scope] = []
             matched_right: set[int] = set()
+            right_for_unmatched = cached_right
 
             for scope in scopes:
+                right_table = (
+                    self._resolve_source(join.source, scope)
+                    if correlated
+                    else cached_right
+                )
+                right_for_unmatched = right_table
+                right_rows = list(right_table.rows)
                 matched = False
                 for row_index, row in enumerate(right_rows):
                     right_source = RowSource(right_table, right_alias, row)
@@ -1167,6 +1475,10 @@ class Executor:
                     output.append(Scope((*scope.sources, RowSource(right_table, right_alias, None)), outer=self._outer_scope))
 
             if join.kind in {"RIGHT", "FULL"}:
+                right_table = right_for_unmatched
+                if right_table is None:
+                    right_table = self._resolve_source(join.source)
+                right_rows = list(right_table.rows)
                 for row_index, row in enumerate(right_rows):
                     if row_index in matched_right:
                         continue
@@ -1174,7 +1486,7 @@ class Executor:
                         Scope((*shape, RowSource(right_table, right_alias, row)), outer=self._outer_scope)
                     )
 
-            if join.kind in {"CROSS", "CROSS APPLY"}:
+            if join.kind in {"CROSS", "CROSS APPLY"} and not correlated:
                 output = []
                 for scope in scopes:
                     for row in right_rows:
@@ -1185,48 +1497,92 @@ class Executor:
 
         return scopes
 
-    def _resolve_source(self, source) -> TableMock:
+    def _resolve_source(self, source, outer_scope=None) -> TableMock:
         if isinstance(source, ast.DerivedTableSource):
-            return self._materialize_result(
-                source.effective_name, self._execute_query(source.select)
-            )
+            previous_outer = self._outer_scope
+            if outer_scope is not None:
+                self._outer_scope = outer_scope
+            try:
+                return self._materialize_result(
+                    source.effective_name, self._execute_query(source.select)
+                )
+            finally:
+                self._outer_scope = previous_outer
         if isinstance(source, ast.PivotSource):
             return self._pivot_source(source)
         if isinstance(source, ast.UnpivotSource):
             return self._unpivot_source(source)
         if isinstance(source, ast.TableFunctionSource):
-            return self._table_function_source(source)
+            return self._table_function_source(
+                source, outer_scope or self._outer_scope
+            )
         return self._resolve_source_table(source.name, source.schema)
 
     def _pivot_source(self, source: ast.PivotSource) -> TableMock:
         base = self._resolve_source(source.source)
         pivot_column = base.get_column(source.column)
-        aggregate = source.aggregate
-        value_column = None
-        if aggregate.args and isinstance(aggregate.args[0], ast.ColumnRef):
-            value_column = base.try_get_column(aggregate.args[0].name)
-        if value_column is None:
+        aggregates = tuple(source.aggregates) or (source.aggregate,)
+        aggregate_aliases = tuple(source.aggregate_aliases)
+        value_ordinals: set[int] = set()
+        for aggregate in aggregates:
+            if aggregate.args and isinstance(aggregate.args[0], ast.ColumnRef):
+                value_column = base.try_get_column(aggregate.args[0].name)
+                if value_column is not None:
+                    value_ordinals.add(value_column.ordinal)
+        if not value_ordinals and not all(
+            aggregate.name.upper() in {"COUNT", "COUNT_BIG"}
+            and aggregate.args
+            and isinstance(aggregate.args[0], ast.Star)
+            for aggregate in aggregates
+        ):
             raise errors.ProgrammingError("PIVOT aggregate requires a column argument")
         group_columns = [
             column
             for column in base.columns
-            if column.ordinal not in {pivot_column.ordinal, value_column.ordinal}
+            if column.ordinal != pivot_column.ordinal
+            and column.ordinal not in value_ordinals
         ]
         groups: dict[tuple[object, ...], list[tuple[object, ...]]] = {}
         for row in base.rows:
             key = tuple(row[column.ordinal] for column in group_columns)
             groups.setdefault(key, []).append(row)
 
+        def output_name(
+            value_index: int,
+            pivot_value: str,
+            aggregate_index: int,
+        ) -> str:
+            label = (
+                source.value_aliases[value_index]
+                if value_index < len(source.value_aliases)
+                and source.value_aliases[value_index]
+                else pivot_value
+            )
+            if len(aggregates) == 1:
+                return label
+            aggregate_label = (
+                aggregate_aliases[aggregate_index]
+                if aggregate_index < len(aggregate_aliases)
+                and aggregate_aliases[aggregate_index]
+                else aggregates[aggregate_index].name.lower()
+            )
+            return f"{label}_{aggregate_label}"
+
         infos = tuple(_column_info(column) for column in group_columns) + tuple(
             ColumnInfo(
-                value,
+                output_name(index, value, aggregate_index),
                 DbType.INT64
-                if aggregate.name.upper() == "COUNT"
+                if aggregates[aggregate_index].name.upper()
+                in {"COUNT", "COUNT_BIG"}
                 else DbType.DECIMAL,
                 None,
-                2 if aggregate.name.upper() != "COUNT" else None,
+                2
+                if aggregates[aggregate_index].name.upper()
+                not in {"COUNT", "COUNT_BIG"}
+                else None,
             )
-            for value in source.values
+            for index, value in enumerate(source.values)
+            for aggregate_index in range(len(aggregates))
         )
         rows: list[tuple[object, ...]] = []
         for key, group_rows in groups.items():
@@ -1237,17 +1593,22 @@ class Executor:
                     for row in group_rows
                     if self.values_equal(row[pivot_column.ordinal], pivot_value)
                 ]
-                if not matching:
-                    output.append(0 if aggregate.name.upper() == "COUNT" else None)
-                    continue
                 scopes = [
                     Scope((RowSource(base, base.name, row),)) for row in matching
                 ]
-                output.append(
-                    GroupScope(self, scopes).aggregate(
-                        aggregate.name, aggregate.args, aggregate.distinct
+                for aggregate in aggregates:
+                    if not matching:
+                        output.append(
+                            0
+                            if aggregate.name.upper() in {"COUNT", "COUNT_BIG"}
+                            else None
+                        )
+                        continue
+                    output.append(
+                        GroupScope(self, scopes).aggregate(
+                            aggregate.name, aggregate.args, aggregate.distinct
+                        )
                     )
-                )
             rows.append(tuple(output))
         return self._build_function_table(
             ast.TableFunctionSource(source.effective_name),
@@ -1280,7 +1641,7 @@ class Executor:
             group_values = tuple(row[column.ordinal] for column in group_columns)
             for column in pivot_columns:
                 value = row[column.ordinal]
-                if value is None:
+                if value is None and not source.include_nulls:
                     continue
                 rows.append((*group_values, column.name, value))
         return self._build_function_table(
@@ -1289,9 +1650,14 @@ class Executor:
             rows,
         )
 
-    def _table_function_source(self, source: ast.TableFunctionSource) -> TableMock:
+    def _table_function_source(
+        self,
+        source: ast.TableFunctionSource,
+        outer_scope: Scope | None = None,
+    ) -> TableMock:
         name = source.name.upper()
-        values = [self.evaluate(argument, Scope(())) for argument in source.args]
+        scope = Scope((), outer=outer_scope)
+        values = [self.evaluate(argument, scope) for argument in source.args]
         if name == "OPENJSON":
             document = values[0] if values else None
             parsed = self._parse_json_document(document)
@@ -1637,10 +2003,77 @@ class Executor:
             temporary = self.temp_schema.try_get_table(name)
             if temporary is not None:
                 return temporary
+        if schema is None and key == "dual" and self.dialect.name == "oracle":
+            dual = TableMock(self.database.get_schema(None), "DUAL")
+            dual.add_column("DUMMY", DbType.STRING, size=1)
+            dual.insert(("X",))
+            return dual
+        if schema is None and key == "rdb$database" and self.dialect.name == "firebird":
+            pseudo = TableMock(self.database.get_schema(None), "RDB$DATABASE")
+            pseudo.insert(())
+            return pseudo
+        if (
+            self.dialect.name == "db2"
+            and key == "sysdummy1"
+            and schema is not None
+            and identifier_key(schema) == "sysibm"
+        ):
+            pseudo = TableMock(self.database.get_schema(None), "SYSDUMMY1")
+            pseudo.insert(())
+            return pseudo
+        if (
+            self.dialect.name == "sqlite"
+            and key in {
+                "sqlite_master",
+                "sqlite_schema",
+                "sqlite_temp_master",
+            }
+            and (schema is None or identifier_key(schema) == "main")
+        ):
+            return self._sqlite_master_table(name)
         view = self.database.try_get_view(name, schema=schema)
         if view is None:
             return self.database.get_table(name, schema=schema)
         return self._materialize_view(view, self._execute_query(view.select), schema)
+
+    def _sqlite_master_table(self, name: str) -> TableMock:
+        """Build the ``sqlite_master`` catalog view used by SQLite tools."""
+
+        master = TableMock(self.database.get_schema(None), name)
+        master.add_column("type", DbType.STRING, size=20, nullable=False)
+        master.add_column("name", DbType.STRING, size=255, nullable=False)
+        master.add_column("tbl_name", DbType.STRING, size=255, nullable=False)
+        master.add_column("rootpage", DbType.INT32)
+        master.add_column("sql", DbType.STRING, size=4000)
+        schemas = list(self.database.schemas)
+        if identifier_key(name) == "sqlite_temp_master":
+            schemas = [self.temp_schema] if self.temp_schema is not None else []
+        for schema in schemas:
+            for table in schema.tables:
+                master.insert(
+                    (
+                        "table",
+                        table.name,
+                        table.name,
+                        0,
+                        f"CREATE TABLE {table.name} (...)",
+                    )
+                )
+                for index in table.indexes:
+                    master.insert(("index", index.name, table.name, 0, None))
+                for trigger in table.triggers:
+                    master.insert(("trigger", trigger.name, table.name, 0, None))
+            for view in schema.views:
+                master.insert(
+                    (
+                        "view",
+                        view.name,
+                        view.name,
+                        0,
+                        f"CREATE VIEW {view.name} AS ...",
+                    )
+                )
+        return master
 
     def _execute_query(self, select) -> ResultSet:
         if isinstance(select, ast.SelectStatement):
@@ -1737,12 +2170,19 @@ class Executor:
                 DbType.ANSI_STRING_FIXED_LENGTH,
             } and size is None:
                 size = 255
+            scale = info.scale
+            if info.db_type in {
+                DbType.DECIMAL,
+                DbType.CURRENCY,
+                DbType.VAR_NUMERIC,
+            } and scale is None:
+                scale = 2
             table.add_column(
                 column_name,
                 info.db_type,
                 nullable=True,
                 size=size,
-                decimal_places=info.scale,
+                decimal_places=scale,
             )
         table._rows = [tuple(row) for row in result.rows]
         return table
@@ -1803,7 +2243,19 @@ class Executor:
                     infos.append(_column_info(column))
                 continue
             if isinstance(item.expr, ast.ColumnRef) and not (
-                item.expr.name.upper() in {"@@ROWCOUNT", "ROWCOUNT", "@@IDENTITY", "IDENTITY", "SQLERRM"}
+                item.expr.name.upper() in {
+                    "@@ROWCOUNT",
+                    "ROWCOUNT",
+                    "@@IDENTITY",
+                    "IDENTITY",
+                    "SQLERRM",
+                    "CURRENT_ROLE",
+                    "CURRENT_USER",
+                    "CURRENT_CATALOG",
+                    "CURRENT_DATABASE",
+                    "CURRENT_SCHEMA",
+                    "DBTIMEZONE",
+                }
                 or (
                     item.expr.qualifier is not None
                     and item.expr.name.upper() in {"NEXTVAL", "CURRVAL"}
@@ -1937,31 +2389,36 @@ class Executor:
                 )
 
         rows = list(first.rows)
+        groups: list[tuple[list[tuple[object, ...]], str | None]] = [(rows, None)]
         for index, operator in enumerate(statement.operators):
             other = list(results[index + 1].rows)
+            if operator in {"INTERSECT", "INTERSECT ALL"}:
+                rows = _set_intersect_rows(
+                    rows,
+                    other,
+                    operator == "INTERSECT ALL",
+                    self.dialect.text_case_insensitive,
+                )
+                groups[-1] = (rows, groups[-1][1])
+                continue
+            groups.append((other, operator))
+            rows = other
+        rows = groups[0][0]
+        for group_rows, operator in groups[1:]:
             if operator == "UNION ALL":
-                rows.extend(other)
+                rows = rows + group_rows
             elif operator == "UNION":
-                seen = {_row_key(row, self.dialect.text_case_insensitive) for row in rows}
-                for row in other:
-                    key = _row_key(row, self.dialect.text_case_insensitive)
-                    if key not in seen:
-                        seen.add(key)
-                        rows.append(row)
-            elif operator in {"INTERSECT", "INTERSECT ALL"}:
-                keys = {_row_key(row, self.dialect.text_case_insensitive) for row in other}
-                rows = [
-                    row
-                    for row in rows
-                    if _row_key(row, self.dialect.text_case_insensitive) in keys
-                ]
-            elif operator in {"EXCEPT", "EXCEPT ALL"}:
-                keys = {_row_key(row, self.dialect.text_case_insensitive) for row in other}
-                rows = [
-                    row
-                    for row in rows
-                    if _row_key(row, self.dialect.text_case_insensitive) not in keys
-                ]
+                rows = _set_union_rows(
+                    rows, group_rows, self.dialect.text_case_insensitive
+                )
+            elif operator == "EXCEPT ALL":
+                rows = _set_except_rows(
+                    rows, group_rows, True, self.dialect.text_case_insensitive
+                )
+            elif operator == "EXCEPT":
+                rows = _set_except_rows(
+                    rows, group_rows, False, self.dialect.text_case_insensitive
+                )
 
         if statement.order_by:
             rows = self._order_compound(rows, columns, statement.order_by)
@@ -1971,6 +2428,7 @@ class Executor:
             rows = rows[offset:]
         if limit is not None:
             rows = rows[: max(0, limit)]
+        self.last_found_rows = len(rows)
         return ResultSet(columns=columns, rows=rows, rowcount=len(rows))
 
     def _order_compound(
@@ -2033,6 +2491,9 @@ class Executor:
 
         inserted: list[tuple[object, ...]] = []
         updated: list[tuple[object, ...]] = []
+        changed_updates = 0
+        snapshot = tuple(table.rows)
+        next_identity = table.next_identity
         for values in proposed:
             outcome = self._insert_or_conflict(
                 table,
@@ -2042,21 +2503,36 @@ class Executor:
             )
             if outcome is None:
                 continue
-            row, was_update = outcome
+            row, was_update, changed = outcome
             if was_update:
                 updated.append(row)
+                if changed:
+                    changed_updates += 1
             else:
                 inserted.append(row)
                 self._fire_triggers(table, "INSERT", new_row=row)
 
         lastrowid = table.last_insert_id
         self.last_insert_id = lastrowid
+        try:
+            self._validate_functional_unique(table)
+        except Exception:
+            table._rows = list(snapshot)
+            table.next_identity = next_identity
+            raise
         rows_for_returning = inserted + updated
         columns, returned = self._project_returning(statement.returning, table, rows_for_returning)
+        if (
+            self.dialect.name in {"mysql", "mariadb"}
+            and statement.on_duplicate_assignments
+        ):
+            rowcount = len(inserted) + 2 * changed_updates
+        else:
+            rowcount = len(inserted) + len(updated)
         return ResultSet(
             columns=columns,
             rows=returned,
-            rowcount=len(inserted) + len(updated),
+            rowcount=rowcount,
             lastrowid=lastrowid,
         )
 
@@ -2102,10 +2578,23 @@ class Executor:
         statement: ast.InsertStatement,
         partition: str | None = None,
     ) -> tuple[tuple[object, ...], bool] | None:
-        conflict_index = self._conflict_index(table, values)
+        conflict_index = self._conflict_index(
+            table,
+            values,
+            statement.conflict_target_columns,
+            statement.conflict_constraint,
+        )
+        if conflict_index is not None and statement.conflict_target_where is not None:
+            existing_scope = Scope(
+                (RowSource(table, table.name, table.rows[conflict_index]),)
+            )
+            if not truthy(
+                self.evaluate(statement.conflict_target_where, existing_scope)
+            ):
+                conflict_index = None
         if conflict_index is None:
             table.insert(values, partition=partition)
-            return table.rows[-1], False
+            return table.rows[-1], False, True
 
         action = (statement.conflict_action or "").upper()
         if action == "IGNORE":
@@ -2113,7 +2602,7 @@ class Executor:
         if action == "REPLACE":
             table.delete_row(conflict_index)
             table.insert(values, partition=partition)
-            return table.rows[-1], False
+            return table.rows[-1], False, True
         if action in {"ROLLBACK", "ABORT", "FAIL"}:
             table.insert(values, partition=partition)
 
@@ -2123,7 +2612,7 @@ class Executor:
         assignments = statement.on_conflict_assignments or statement.on_duplicate_assignments
         if not assignments:
             table.insert(values)
-            return table.rows[-1], False
+            return table.rows[-1], False, True
 
         existing = table.rows[conflict_index]
         proposed = list(existing)
@@ -2138,19 +2627,55 @@ class Executor:
                 RowSource(table, "excluded", tuple(proposed), hidden_unqualified=True),
             )
         )
+        if statement.conflict_update_where is not None and not truthy(
+            self.evaluate(statement.conflict_update_where, excluded_scope)
+        ):
+            return None
         updates = {
             name: self.evaluate(expression, excluded_scope)
             for name, expression in assignments
         }
         table.update_row(conflict_index, updates)
-        return table.rows[conflict_index], True
+        changed = tuple(existing) != tuple(table.rows[conflict_index])
+        return table.rows[conflict_index], True, changed
 
-    def _conflict_index(self, table: TableMock, values: Mapping[str, object]) -> int | None:
+    def _conflict_index(
+        self,
+        table: TableMock,
+        values: Mapping[str, object],
+        target_columns: Sequence[str] = (),
+        constraint_name: str | None = None,
+    ) -> int | None:
         candidates: list[tuple[int, ...]] = []
-        if table.primary_key:
-            candidates.append(tuple(column.ordinal for column in table.primary_key))
-        for constraint in table.unique_constraints:
-            candidates.append(constraint.columns)
+        if constraint_name is not None:
+            key = identifier_key(str(constraint_name).split(".")[-1])
+            candidates.extend(
+                constraint.columns
+                for constraint in table.unique_constraints
+                if identifier_key(constraint.name) == key
+            )
+        elif target_columns:
+            wanted = tuple(identifier_key(name) for name in target_columns)
+            if table.primary_key:
+                names = tuple(
+                    identifier_key(column.name) for column in table.primary_key
+                )
+                if names == wanted:
+                    candidates.append(
+                        tuple(column.ordinal for column in table.primary_key)
+                    )
+            candidates.extend(
+                constraint.columns
+                for constraint in table.unique_constraints
+                if tuple(
+                    identifier_key(name) for name in constraint.column_names
+                ) == wanted
+            )
+        else:
+            if table.primary_key:
+                candidates.append(tuple(column.ordinal for column in table.primary_key))
+            for constraint in table.unique_constraints:
+                candidates.append(constraint.columns)
         for columns in candidates:
             names = [table._columns[ordinal].name for ordinal in columns]
             if any(name not in values for name in names):
@@ -2169,15 +2694,27 @@ class Executor:
         items: Sequence[ast.SelectItem],
         table: TableMock,
         rows: Sequence[tuple[object, ...]],
+        deleted_rows: Sequence[tuple[object, ...]] | None = None,
     ) -> tuple[tuple[ColumnInfo, ...], list[tuple[object, ...]]]:
         if not items or not rows:
             return (), []
         columns: tuple[ColumnInfo, ...] | None = None
         projected: list[tuple[object, ...]] = []
-        for row in rows:
+        for index, row in enumerate(rows):
+            deleted = (
+                deleted_rows[index]
+                if deleted_rows is not None and index < len(deleted_rows)
+                else row
+            )
             values, _aliases, infos = self._project(
                 items,
-                Scope((RowSource(table, table.name, row),)),
+                Scope(
+                    (
+                        RowSource(table, table.name, row),
+                        RowSource(table, "inserted", row, hidden_unqualified=True),
+                        RowSource(table, "deleted", deleted, hidden_unqualified=True),
+                    )
+                ),
             )
             if columns is None:
                 columns = infos
@@ -2185,6 +2722,16 @@ class Executor:
         return columns or (), projected
 
     def execute_update(self, statement: ast.UpdateStatement) -> ResultSet:
+        base_source = statement.source
+        joins = tuple(statement.leading_joins)
+        if statement.from_source is not None:
+            if identifier_key(statement.source.name) == identifier_key(
+                statement.from_source.effective_name
+            ):
+                base_source = statement.from_source
+            joins = joins + tuple(statement.from_joins)
+        if joins:
+            return self._execute_join_update(statement, base_source, joins)
         table = self._table_for_write(statement.source.name, statement.source.schema)
         alias = statement.source.effective_name
         source_table = None
@@ -2196,6 +2743,8 @@ class Executor:
             source_alias = statement.from_source.effective_name
         updates = 0
         returned: list[tuple[object, ...]] = []
+        deleted_rows: list[tuple[object, ...]] = []
+        snapshot = tuple(table.rows)
         candidates = self.partition_candidates(statement.where, table)
         for index, row in enumerate(table.rows):
             if not table.row_matches_partitions(index, statement.source.partitions):
@@ -2235,14 +2784,105 @@ class Executor:
             updates += 1
             if statement.returning:
                 returned.append(table.rows[index])
-        columns, projected = self._project_returning(statement.returning, table, returned)
+                deleted_rows.append(row)
+        columns, projected = self._project_returning(
+            statement.returning, table, returned, deleted_rows
+        )
+        try:
+            self._validate_functional_unique(table)
+        except Exception:
+            table._rows = list(snapshot)
+            raise
+        return ResultSet(columns=columns, rows=projected, rowcount=updates)
+
+    def _execute_join_update(
+        self,
+        statement: ast.UpdateStatement,
+        base_source: ast.TableSource,
+        joins: tuple[ast.Join, ...],
+    ) -> ResultSet:
+        """Execute UPDATE with JOIN targets or UPDATE ... FROM ... JOIN."""
+
+        table = self._resolve_source_table(base_source.name, base_source.schema)
+        shape = ast.SelectStatement(
+            items=(),
+            source=base_source,
+            joins=joins,
+            where=statement.where,
+        )
+        scopes = self._source_scopes(shape)
+        index_by_identity = {
+            id(row): index for index, row in enumerate(table.rows)
+        }
+        snapshot = tuple(table.rows)
+        processed: set[int] = set()
+        returned: list[tuple[object, ...]] = []
+        deleted_rows: list[tuple[object, ...]] = []
+        updates = 0
+        for scope in scopes:
+            target_source = scope.sources[0]
+            index = index_by_identity.get(id(target_source.row))
+            if index is None or index in processed:
+                continue
+            if statement.where is not None and not truthy(
+                self.evaluate(statement.where, scope)
+            ):
+                continue
+            row = table.rows[index]
+            values = {
+                column: self.evaluate(expression, scope)
+                for column, expression in statement.assignments
+            }
+            new_row = list(row)
+            for name, value in values.items():
+                column = table.get_column(name)
+                new_row[column.ordinal] = column.coerce(value)
+            self._check_update_restrictions(table, row, tuple(new_row))
+            table.update_row(index, values)
+            self._apply_update_actions(table, row, tuple(new_row))
+            self._fire_triggers(
+                table, "UPDATE", old_row=row, new_row=table.rows[index]
+            )
+            processed.add(index)
+            updates += 1
+            if statement.returning:
+                returned.append(table.rows[index])
+                deleted_rows.append(row)
+        columns, projected = self._project_returning(
+            statement.returning, table, returned, deleted_rows
+        )
+        try:
+            self._validate_functional_unique(table)
+        except Exception:
+            table._rows = list(snapshot)
+            raise
         return ResultSet(columns=columns, rows=projected, rowcount=updates)
 
     def execute_block(self, statement: ast.ExecuteBlockStatement) -> ResultSet:
         """Execute an EXECUTE BLOCK body with variables and loops."""
 
-        execute_procedural_block(self, statement.body_sql)
-        return ResultSet(rowcount=0)
+        variables: dict[str, object] = {}
+        bound = self.parameters
+        for index, parameter in enumerate(statement.parameters):
+            value = None
+            found = False
+            if isinstance(bound, Mapping):
+                for key in (parameter.name, parameter.name.casefold()):
+                    if key in bound:
+                        value = bound[key]
+                        found = True
+                        break
+            elif index < len(bound):
+                value = bound[index]
+                found = True
+            if not found and parameter.default is not None:
+                value = self.evaluate(parameter.default, Scope(()))
+            variables[identifier_key(parameter.name)] = value
+        for parameter in statement.returns:
+            variables.setdefault(identifier_key(parameter.name), None)
+        variables["_block_rowcount"] = 0
+        execute_procedural_block(self, statement.body_sql, variables)
+        return ResultSet(rowcount=int(variables.get("_block_rowcount", 0)))
 
     def execute_call(self, statement: ast.CallStatement) -> ResultSet:
         """Execute a registered procedure and return its outputs."""
@@ -2256,6 +2896,35 @@ class Executor:
         procedure = self.database.get_procedure(name)
         if hasattr(procedure, "required_in"):
             result = execute_definition(procedure, arguments, provider=self.dialect.name)
+            if getattr(procedure, "body_sql", ""):
+                all_parameters = (
+                    tuple(procedure.required_in)
+                    + tuple(procedure.optional_in)
+                    + tuple(procedure.out_params)
+                )
+                if isinstance(arguments, Mapping):
+                    variables = {
+                        parameter.name: arguments.get(parameter.name)
+                        for parameter in all_parameters
+                    }
+                else:
+                    argument_values = list(arguments or ())
+                    variables = {
+                        parameter.name: (
+                            argument_values[index]
+                            if index < len(argument_values)
+                            else None
+                        )
+                        for index, parameter in enumerate(all_parameters)
+                    }
+                execute_procedural_block(self, procedure.body_sql, variables)
+                result = replace(
+                    result,
+                    parameters=tuple(
+                        variables.get(parameter.name)
+                        for parameter in all_parameters
+                    ),
+                )
             columns = tuple(ColumnInfo(column) for column in result.columns)
             return ResultSet(
                 columns=columns,
@@ -2341,13 +3010,23 @@ class Executor:
                 for clause in statement.clauses:
                     if clause.kind != "MATCHED" or not clause_matches(clause, scope):
                         continue
-                    if clause.action == "UPDATE":
+                    if clause.action in {"UPDATE", "UPDATE_DELETE"}:
                         values = {
                             name: self.evaluate(expression, scope)
                             for name, expression in clause.assignments
                         }
-                        operations.append(("UPDATE", target_row, values))
+                        if clause.action == "UPDATE_DELETE" and (
+                            clause.delete_condition is None
+                            or truthy(self.evaluate(clause.delete_condition, scope))
+                        ):
+                            operations.append(("UPDATE_DELETE", target_row, values))
+                        else:
+                            operations.append(("UPDATE", target_row, values))
                     elif clause.action == "DELETE":
+                        if clause.delete_condition is not None and not truthy(
+                            self.evaluate(clause.delete_condition, scope)
+                        ):
+                            break
                         operations.append(("DELETE", target_row, None))
                     break
                 continue
@@ -2397,13 +3076,17 @@ class Executor:
             )
             if current is None:
                 continue
-            if action == "UPDATE":
+            if action in {"UPDATE", "UPDATE_DELETE"}:
                 previous = target.rows[current]
                 target.update_row(current, values or {})
                 affected += 1
                 self._fire_triggers(
                     target, "UPDATE", old_row=previous, new_row=target.rows[current]
                 )
+                if action == "UPDATE_DELETE":
+                    self._apply_delete_actions(target, target.rows[current], set())
+                    target.delete_row(current)
+                    affected += 1
             elif action == "DELETE":
                 self._apply_delete_actions(target, target_row, set())
                 current = next(
@@ -2428,44 +3111,62 @@ class Executor:
     def execute_delete(self, statement: ast.DeleteStatement) -> ResultSet:
         table = self._table_for_write(statement.source.name, statement.source.schema)
         alias = statement.source.effective_name
-        source_table = None
-        source_alias = None
-        candidates = self.partition_candidates(statement.where, table)
-        if statement.using_source is not None:
-            source_table = self._resolve_source_table(
-                statement.using_source.name, statement.using_source.schema
+        if statement.delete_joins:
+            shape = ast.SelectStatement(
+                items=(),
+                source=statement.source,
+                joins=statement.delete_joins,
+                where=statement.where,
             )
-            source_alias = statement.using_source.effective_name
+            targets = []
+            seen_targets: set[int] = set()
+            for scope in self._source_scopes(shape):
+                row = scope.sources[0].row
+                if row is None or id(row) in seen_targets:
+                    continue
+                if statement.where is not None and not truthy(
+                    self.evaluate(statement.where, scope)
+                ):
+                    continue
+                seen_targets.add(id(row))
+                targets.append(row)
+        else:
+            source_table = None
+            source_alias = None
+            candidates = self.partition_candidates(statement.where, table)
+            if statement.using_source is not None:
+                source_table = self._resolve_source(statement.using_source)
+                source_alias = statement.using_source.effective_name
 
-        def matches(row: tuple[object, ...]) -> bool:
-            if source_table is None:
-                return statement.where is None or truthy(
-                    self.evaluate(
-                        statement.where,
-                        Scope((RowSource(table, alias, row), *self._trigger_scope_sources())),
+            def matches(row: tuple[object, ...]) -> bool:
+                if source_table is None:
+                    return statement.where is None or truthy(
+                        self.evaluate(
+                            statement.where,
+                            Scope((RowSource(table, alias, row), *self._trigger_scope_sources())),
+                        )
                     )
-                )
-            for source_row in source_table.rows:
-                combined = Scope(
-                    (
-                        RowSource(table, alias, row),
-                        RowSource(source_table, source_alias, source_row),
-                        *self._trigger_scope_sources(),
+                for source_row in source_table.rows:
+                    combined = Scope(
+                        (
+                            RowSource(table, alias, row),
+                            RowSource(source_table, source_alias, source_row),
+                            *self._trigger_scope_sources(),
+                        )
                     )
-                )
-                if statement.where is None or truthy(self.evaluate(statement.where, combined)):
-                    return True
-            return False
+                    if statement.where is None or truthy(self.evaluate(statement.where, combined)):
+                        return True
+                return False
 
-        targets = [
-            row
-            for index, row in enumerate(table.rows)
-            if table.row_matches_partitions(index, statement.source.partitions)
-            and (
-                candidates is None or table.row_partition(index) in candidates
-            )
-            and matches(row)
-        ]
+            targets = [
+                row
+                for index, row in enumerate(table.rows)
+                if table.row_matches_partitions(index, statement.source.partitions)
+                and (
+                    candidates is None or table.row_partition(index) in candidates
+                )
+                and matches(row)
+            ]
         deleted_rows: list[tuple[object, ...]] = []
         visited: set[tuple[int, int]] = set()
         for target in targets:
@@ -2800,8 +3501,33 @@ class Executor:
         table = self._table_for_write(statement.source.name, statement.source.schema)
         if statement.if_not_exists and table.try_get_index(statement.name) is not None:
             return ResultSet(rowcount=0)
-        table.add_index(statement.name, statement.columns, unique=statement.unique)
+        table.add_index(statement.name, statement.columns, unique=statement.unique, expressions=statement.expressions)
+        self._validate_functional_unique(table)
         return ResultSet(rowcount=0)
+
+    def _validate_functional_unique(self, table: TableMock) -> None:
+        """Enforce uniqueness of expression-based indexes."""
+
+        for index in table.indexes:
+            if not index.unique or not index.expressions:
+                continue
+            seen: set[object] = set()
+            for row in table.rows:
+                scope = Scope((RowSource(table, table.name, row),))
+                values = tuple(
+                    self.evaluate(expression, scope)
+                    for expression in index.expressions
+                )
+                if any(value is None for value in values):
+                    continue
+                key = _row_key(values, self.dialect.text_case_insensitive)
+                if key in seen:
+                    raise errors.DuplicateKeyError(
+                        f"Entrada duplicada para o indice funcional '{index.name}'",
+                        provider=self.dialect.name,
+                        code=errors.CODE_DUPLICATE_KEY,
+                    )
+                seen.add(key)
 
     def execute_drop_index(self, statement: ast.DropIndexStatement) -> ResultSet:
         if statement.source is not None:
@@ -2821,6 +3547,56 @@ class Executor:
             provider=self.dialect.name,
             code=None,
         )
+
+    def execute_create_procedure(
+        self, statement: ast.CreateProcedureStatement
+    ) -> ResultSet:
+        """Register a procedure signature parsed from CREATE PROCEDURE."""
+
+        existing = None
+        try:
+            existing = self.database.get_procedure(statement.name)
+        except errors.TableNotFoundError:
+            existing = None
+        if existing is not None and not statement.or_replace:
+            raise errors.ProgrammingError(
+                f"A procedure '{statement.name}' already exists.",
+                provider=self.dialect.name,
+            )
+        required_in = tuple(
+            ProcedureParameter(parameter.name, str)
+            for parameter in statement.parameters
+            if parameter.default is None
+        )
+        optional_in = tuple(
+            ProcedureParameter(parameter.name, str)
+            for parameter in statement.parameters
+            if parameter.default is not None
+        )
+        out_params = tuple(
+            ProcedureParameter(parameter.name, str)
+            for parameter in statement.out_parameters
+        )
+        self.database.add_procedure(
+            ProcedureDef(
+                statement.name,
+                required_in,
+                optional_in,
+                out_params,
+                body_sql=statement.body_sql,
+            )
+        )
+        return ResultSet(rowcount=0)
+
+    def execute_drop_procedure(
+        self, statement: ast.DropProcedureStatement
+    ) -> ResultSet:
+        """Remove a procedure registered by CREATE PROCEDURE."""
+
+        self.database.drop_procedure(
+            statement.name, if_exists=statement.if_exists
+        )
+        return ResultSet(rowcount=0)
 
     def execute_create_function(self, statement: ast.CreateFunctionStatement) -> ResultSet:
         existing = self.database.try_get_function(statement.name)
@@ -2863,6 +3639,7 @@ class Executor:
             statement.body_sql,
             when=statement.when,
             if_not_exists=statement.if_not_exists,
+            or_replace=statement.or_replace,
         )
         return ResultSet(rowcount=0)
 
@@ -3091,6 +3868,32 @@ class Executor:
                 return self.last_insert_id
             if expr.name.upper() == "SQLERRM":
                 return self.procedure_error_message
+            if expr.qualifier is None:
+                key = expr.name.upper()
+                if key == "CURRENT_ROLE":
+                    if self.dialect.name == "firebird":
+                        return "NONE"
+                    if self.dialect.name == "postgresql":
+                        return "user_postgres"
+                    return "dbo" if self.dialect.name in {"sqlserver", "sqlazure"} else "root"
+                if key == "CURRENT_USER":
+                    if self.dialect.name == "firebird":
+                        return "SYSDBA"
+                    if self.dialect.name == "postgresql":
+                        return "user_postgres"
+                    if self.dialect.name in {"mysql", "mariadb"}:
+                        return "root@localhost"
+                    if self.dialect.name in {"sqlserver", "sqlazure"}:
+                        return "dbo"
+                    if self.dialect.name == "oracle":
+                        return "SYS"
+                    return "root"
+                if key in {"CURRENT_CATALOG", "CURRENT_DATABASE"}:
+                    return "postgres" if self.dialect.name == "postgresql" else self.dialect.default_schema
+                if key == "CURRENT_SCHEMA":
+                    return self.dialect.default_schema
+                if key == "DBTIMEZONE" and self.dialect.name == "oracle":
+                    return "+00:00"
             if expr.qualifier is not None and expr.name.upper() in {"NEXTVAL", "CURRVAL"}:
                 return self._sequence_value(expr.qualifier, expr.name)
             if aliases is not None and expr.qualifier is None:
@@ -3175,6 +3978,15 @@ class Executor:
                     raise errors.ProgrammingError(
                         f"A função agregada {expr.name} exige um contexto agrupado"
                     )
+                if expr.filter is not None:
+                    filtered = tuple(
+                        scope
+                        for scope in context.rows
+                        if truthy(self.evaluate(expr.filter, scope))
+                    )
+                    return GroupScope(self, filtered).aggregate(
+                        expr.name, expr.args, expr.distinct
+                    )
                 return context.aggregate(expr.name, expr.args, expr.distinct)
             return self._evaluate_function(expr, context, aliases)
         raise errors.ProgrammingError(f"Expressão não suportada: {type(expr).__name__}")
@@ -3216,7 +4028,10 @@ class Executor:
             result: object = position + 1
         elif name == "NTILE":
             buckets = int(self.evaluate(expr.args[0], current)) if expr.args else 1
-            buckets = max(1, buckets)
+            if buckets <= 0:
+                raise errors.ProgrammingError(
+                    "NTILE requires a positive integer expression."
+                )
             result = (position * buckets) // count + 1
         elif name in {"RANK", "DENSE_RANK", "PERCENT_RANK", "CUME_DIST"}:
             rank = 1 + sum(
@@ -3233,22 +4048,39 @@ class Executor:
             elif name == "PERCENT_RANK":
                 result = 0.0 if count <= 1 else (rank - 1) / (count - 1)
             elif name == "CUME_DIST":
-                result = (rank + sum(
-                    1
-                    for index in range(position + 1, count)
-                    if self._compare_window_rows(partition[index], current, expr.spec.order_by) == 0
-                )) / count
+                first = position
+                while first > 0 and self._compare_window_rows(
+                    partition[first - 1], current, expr.spec.order_by
+                ) == 0:
+                    first -= 1
+                last = position
+                while last + 1 < count and self._compare_window_rows(
+                    partition[last + 1], current, expr.spec.order_by
+                ) == 0:
+                    last += 1
+                result = (last + 1) / count
             else:
                 result = rank
         elif name in {"LAG", "LEAD"}:
-            offset = int(self.evaluate(expr.args[1], current)) if len(expr.args) > 1 else 1
-            target = position - offset if name == "LAG" else position + offset
-            if 0 <= target < count:
-                result = self.evaluate(expr.args[0], partition[target])
-            elif len(expr.args) > 2:
-                result = self.evaluate(expr.args[2], current)
-            else:
+            if not expr.args:
                 result = None
+            else:
+                offset = (
+                    int(self.evaluate(expr.args[1], current))
+                    if len(expr.args) > 1
+                    else 1
+                )
+                if offset < 0:
+                    raise errors.ProgrammingError(
+                        "LAG and LEAD require a non-negative integer expression."
+                    )
+                target = position - offset if name == "LAG" else position + offset
+                if 0 <= target < count:
+                    result = self.evaluate(expr.args[0], partition[target])
+                elif len(expr.args) > 2:
+                    result = self.evaluate(expr.args[2], current)
+                else:
+                    result = None
         elif name in {"FIRST_VALUE", "LAST_VALUE", "NTH_VALUE"}:
             start, end = self._window_frame(expr.spec, position, count)
             frame = partition[start:end + 1]
@@ -3257,13 +4089,21 @@ class Executor:
             elif name == "LAST_VALUE":
                 target = frame[-1] if frame else None
             else:
-                index = int(self.evaluate(expr.args[1], current)) - 1 if len(expr.args) > 1 else 0
+                index = (
+                    int(self.evaluate(expr.args[1], current)) - 1
+                    if len(expr.args) > 1
+                    else 0
+                )
+                if index < 0:
+                    raise errors.ProgrammingError(
+                        "NTH_VALUE requires a positive integer expression."
+                    )
                 target = frame[index] if 0 <= index < len(frame) else None
             result = None if target is None else self.evaluate(expr.args[0], target)
-        elif name in {"COUNT", "SUM", "AVG", "MIN", "MAX"}:
+        elif name in {"COUNT", "COUNT_BIG", "SUM", "AVG", "MIN", "MAX"}:
             start, end = self._window_frame(expr.spec, position, count)
             frame = partition[start:end + 1]
-            if name == "COUNT" and len(expr.args) == 1 and isinstance(expr.args[0], ast.Star):
+            if name in {"COUNT", "COUNT_BIG"} and len(expr.args) == 1 and isinstance(expr.args[0], ast.Star):
                 result = len(frame)
             else:
                 values = [
@@ -3271,7 +4111,7 @@ class Executor:
                     for scope in frame
                 ] if expr.args else []
                 values = [value for value in values if value is not None]
-                if name == "COUNT":
+                if name in {"COUNT", "COUNT_BIG"}:
                     result = len(values)
                 elif name in {"SUM", "AVG"}:
                     if not values:
@@ -3544,6 +4384,17 @@ class Executor:
             identifier += 1
         return entries
 
+    def _resolve_sqlserver_table(self, object_name: object) -> TableMock | None:
+        text = str(object_name).strip().strip("[]")
+        matches = [
+            table
+            for schema in self.database.schemas
+            for table in schema.tables
+            if table.name.casefold() == text.casefold()
+            or f"{schema.name}.{table.name}".casefold() == text.casefold()
+        ]
+        return matches[0] if len(matches) == 1 else None
+
     def _sqlserver_metadata(
         self,
         name: str,
@@ -3573,11 +4424,18 @@ class Executor:
         if upper in {"GROUPING", "GROUPING_ID"}:
             return 0
         if upper in {"IS_MEMBER", "IS_ROLEMEMBER", "IS_SRVROLEMEMBER"}:
-            role = str(values[0]).upper() if values and values[0] is not None else ""
+            role = str(values[0]).strip().upper() if values and values[0] is not None else ""
+            if not role:
+                return None
             if upper == "IS_SRVROLEMEMBER":
                 return 1 if role == "SYSADMIN" else 0 if role == "SERVERADMIN" else None
-            if role in {"DB_OWNER", "PUBLIC", "DB_DATAREADER"}:
+            is_sqlserver = self.dialect.name == "sqlserver"
+            if role == "PUBLIC":
                 return 1
+            if role == "DB_OWNER":
+                return 1 if (upper == "IS_ROLEMEMBER" or is_sqlserver) else 0
+            if role == "DB_DATAREADER":
+                return 1 if is_sqlserver else 0
             if role == "DB_DATAWRITER":
                 return 0
             return None
@@ -3732,37 +4590,38 @@ class Executor:
             if not values or values[0] is None:
                 return None
             if upper == "COL_LENGTH":
-                table_name = str(values[0])
-                column_name = str(values[1]) if len(values) > 1 else ""
-                table = next(
-                    (item for item in self.database.schemas for item in item.tables if item.name.casefold() == table_name.casefold()),
-                    None,
-                )
+                table = self._resolve_sqlserver_table(values[0])
                 if table is None:
                     return None
+                column_name = str(values[1]) if len(values) > 1 else ""
                 column = table.try_get_column(column_name)
                 if column is None:
                     return None
                 return self._sqlserver_column_length(column)
-            try:
-                identifier = int(values[0])
-            except (TypeError, ValueError):
-                return None
-            match = next((entry for entry in objects if entry[0] == identifier), None)
-            if match is None:
-                return None
-            table = next(
-                (
-                    item
-                    for schema in self.database.schemas
-                    if schema.name.casefold() == match[1].casefold()
-                    for item in schema.tables
-                    if item.name.casefold() == match[2].casefold()
-                ),
-                None,
-            )
-            if table is None:
-                return None
+            if upper == "COLUMNPROPERTY" and isinstance(values[0], str):
+                table = self._resolve_sqlserver_table(values[0])
+                if table is None:
+                    return None
+            else:
+                try:
+                    identifier = int(values[0])
+                except (TypeError, ValueError):
+                    return None
+                match = next((entry for entry in objects if entry[0] == identifier), None)
+                if match is None:
+                    return None
+                table = next(
+                    (
+                        item
+                        for schema in self.database.schemas
+                        if schema.name.casefold() == match[1].casefold()
+                        for item in schema.tables
+                        if item.name.casefold() == match[2].casefold()
+                    ),
+                    None,
+                )
+                if table is None:
+                    return None
             if upper == "COL_NAME":
                 try:
                     ordinal = int(values[1])
@@ -3799,45 +4658,83 @@ class Executor:
         if upper == "TYPE_ID":
             type_name = str(values[0]).lower() if values else ""
             return {
-                "int": 56,
                 "bigint": 127,
-                "smallint": 52,
-                "tinyint": 48,
                 "bit": 104,
-                "varchar": 167,
-                "nvarchar": 231,
-                "datetime": 61,
                 "date": 40,
+                "datetime": 61,
+                "datetime2": 42,
+                "datetimeoffset": 43,
                 "decimal": 106,
+                "numeric": 106,
+                "float": 62,
+                "int": 56,
+                "nchar": 239,
+                "nvarchar": 231,
+                "real": 59,
+                "smallint": 52,
+                "time": 41,
+                "tinyint": 48,
+                "uniqueidentifier": 36,
+                "varchar": 167,
             }.get(type_name)
         if upper == "TYPE_NAME":
             if not values or values[0] is None:
                 return None
             return {
-                56: "int",
-                127: "bigint",
-                52: "smallint",
+                36: "uniqueidentifier",
+                40: "date",
+                41: "time",
+                42: "datetime2",
+                43: "datetimeoffset",
                 48: "tinyint",
+                52: "smallint",
+                56: "int",
+                59: "real",
+                61: "datetime",
+                62: "float",
                 104: "bit",
+                106: "decimal",
+                127: "bigint",
                 167: "varchar",
                 231: "nvarchar",
-                61: "datetime",
-                40: "date",
-                106: "decimal",
+                239: "nchar",
             }.get(int(values[0]))
         if upper == "TYPEPROPERTY":
             type_name = str(values[0]).lower() if values else ""
             property_name = str(values[1]).upper() if len(values) > 1 else ""
-            if property_name == "OWNERID" and type_name in {"int", "bigint", "varchar", "nvarchar"}:
-                return 1
-            if property_name == "ALLOWSNULL":
-                return 1
-            if property_name in {"ISCOMPUTED", "ISCURSORTYPE", "ISTABLETYPE"}:
-                return 0
+            known_types = {
+                "bigint", "bit", "date", "datetime", "datetime2",
+                "datetimeoffset", "decimal", "numeric", "float", "int",
+                "nchar", "nvarchar", "real", "smallint", "time", "tinyint",
+                "uniqueidentifier", "varchar",
+            }
+            if property_name == "OWNERID":
+                return 1 if type_name in known_types else None
             if property_name == "PRECISION":
-                return {"int": 10, "bigint": 19, "smallint": 5, "tinyint": 3}.get(type_name)
+                return {
+                    "bigint": 19,
+                    "bit": 1,
+                    "date": 10,
+                    "datetime": 23,
+                    "datetime2": 27,
+                    "datetimeoffset": 34,
+                    "decimal": 38,
+                    "numeric": 38,
+                    "float": 53,
+                    "int": 10,
+                    "real": 24,
+                    "smallint": 5,
+                    "time": 16,
+                    "tinyint": 3,
+                }.get(type_name)
+            if property_name == "ALLOWSNULL":
+                return 1 if type_name in known_types else None
+            if property_name in {"ISCOMPUTED", "ISCURSORTYPE", "ISTABLETYPE"}:
+                return 0 if type_name in known_types else None
             if property_name == "SCALE":
-                return 0 if type_name in {"int", "bigint", "smallint", "tinyint"} else None
+                return 0 if type_name in {
+                    "int", "bigint", "smallint", "tinyint"
+                } else None
             if property_name == "MAXLENGTH":
                 return {
                     "int": 4,
@@ -3873,6 +4770,19 @@ class Executor:
             "GUID": 16,
         }.get(name, 0)
 
+    def _temporal_now(self) -> datetime:
+        if self.dialect.name in {
+            "sqlite",
+            "sqlserver",
+            "sqlazure",
+            "postgresql",
+            "mysql",
+            "mariadb",
+            "db2",
+        }:
+            return datetime.now(timezone.utc).replace(tzinfo=None)
+        return datetime.now()
+
     def _evaluate_function(
         self,
         expr: ast.FunctionCall,
@@ -3887,7 +4797,9 @@ class Executor:
         if name == "MATCH":
             values = [self.evaluate(argument, context, aliases=aliases) for argument in args]
             return " ".join(self._text(value) for value in values if value is not None)
-        if name in {"ROWCOUNT", "ROWCOUNT_BIG", "FOUND_ROWS", "ROW_COUNT"} and not args:
+        if name == "FOUND_ROWS" and not args:
+            return self.last_found_rows
+        if name in {"ROWCOUNT", "ROWCOUNT_BIG", "ROW_COUNT", "CHANGES"} and not args:
             return self.last_rowcount
         if name == "CURRENT_QUERY" and not args:
             return self.current_query_text
@@ -3920,12 +4832,17 @@ class Executor:
             result = sequence.set_value((base or 0) + step, True)
             self.last_sequence_value = result
             return result
-        if name in {"COALESCE", "IFNULL", "NVL"}:
+        if name in {"COALESCE", "IFNULL", "ISNULL", "NVL"}:
             for argument in args:
                 value = self.evaluate(argument, context, aliases=aliases)
                 if value is not None:
                     return value
             return None
+        if name == "NVL2" and len(args) >= 3:
+            value = self.evaluate(args[0], context, aliases=aliases)
+            return self.evaluate(
+                args[2] if value is None else args[1], context, aliases=aliases
+            )
         if name == "NULLIF" and len(args) == 2:
             left = self.evaluate(args[0], context, aliases=aliases)
             right = self.evaluate(args[1], context, aliases=aliases)
@@ -3935,12 +4852,43 @@ class Executor:
             branch = args[1] if truthy(condition) else args[2]
             return self.evaluate(branch, context, aliases=aliases)
         if name in {"CURRENT_DATE", "CURDATE"}:
-            return date.today()
+            return self._temporal_now().date()
         if name in {"CURRENT_TIME", "CURTIME", "LOCALTIME"}:
-            return datetime.now().time().replace(microsecond=0)
+            return self._temporal_now().time().replace(microsecond=0)
         if name in {"CURRENT_TIMESTAMP", "NOW", "GETDATE", "SYSDATETIME", "LOCALTIMESTAMP"}:
-            return datetime.now().replace(microsecond=0)
+            return self._temporal_now().replace(microsecond=0)
+        if name in {"GETUTCDATE", "SYSUTCDATETIME", "UTC_TIMESTAMP"}:
+            return datetime.now(timezone.utc).replace(tzinfo=None, microsecond=0)
+        if name == "UTC_DATE":
+            return datetime.now(timezone.utc).date()
+        if name == "UTC_TIME":
+            return datetime.now(timezone.utc).time().replace(microsecond=0)
+        if name == "SYSDATETIMEOFFSET":
+            if self.dialect.name in {
+                "sqlite",
+                "sqlserver",
+                "sqlazure",
+                "postgresql",
+                "mysql",
+                "mariadb",
+                "db2",
+            }:
+                return datetime.now(timezone.utc).replace(microsecond=0)
+            return datetime.now().astimezone().replace(microsecond=0)
+        if name in {
+            "SYSDATE",
+            "SYSTEMDATE",
+            "SYSTIMESTAMP",
+            "STATEMENT_TIMESTAMP",
+            "TRANSACTION_TIMESTAMP",
+            "CLOCK_TIMESTAMP",
+        }:
+            return self._temporal_now().replace(microsecond=0)
         if name in {"CURRENT_USER", "SESSION_USER", "SYSTEM_USER", "USER"}:
+            if self.dialect.name == "firebird":
+                return "SYSDBA"
+            if self.dialect.name == "postgresql":
+                return "user_postgres"
             if self.dialect.name in {"mysql", "mariadb"}:
                 return "root@localhost"
             if self.dialect.name in {"sqlserver", "sqlazure"}:
@@ -4008,6 +4956,25 @@ class Executor:
             "GROUPING_ID",
         } and self.dialect.name in {"sqlserver", "sqlazure"}:
             return self._sqlserver_metadata(name, args, context, aliases)
+        if self.dialect.name == "postgresql":
+            if name in {"CURRENT_DATABASE", "CURRENT_CATALOG", "DATABASE"} and not args:
+                return "postgres"
+            if name in {"CURRENT_ROLE", "CURRENT_USER", "USER"} and not args:
+                return "user_postgres"
+            if name == "CURRENT_SCHEMAS":
+                return ["public"]
+            if name == "CURRENT_SETTING":
+                if not args:
+                    return None
+                setting = self._text(
+                    self.evaluate(args[0], context, aliases=aliases)
+                ).strip().lower()
+                return {
+                    "application_name": "DbSqlLikeMem",
+                    "search_path": '"$user", public',
+                    "server_version": str(self.dialect.version),
+                    "server_version_num": str(int(self.dialect.version) * 10000),
+                }.get(setting)
         if name in {"DATABASE", "SCHEMA", "CURRENT_DATABASE", "CURRENT_SCHEMA"} and not args:
             return self.dialect.default_schema
         if name == "CONNECTION_ID" and not args:
@@ -4038,41 +5005,68 @@ class Executor:
         if name in {"JSON_EXTRACT", "JSON_VALUE", "JSON_QUERY"} and len(args) >= 2:
             document = self.evaluate(args[0], context, aliases=aliases)
             path = self.evaluate(args[1], context, aliases=aliases)
-            value = self._json_access(document, path, True)
+            value = self._json_lookup(document, path)
+            if value is None:
+                return None
+            if name == "JSON_QUERY":
+                return (
+                    json.dumps(value, ensure_ascii=False)
+                    if isinstance(value, (dict, list))
+                    else None
+                )
             if name == "JSON_VALUE":
-                return None if value is None else self._text(value)
+                if isinstance(value, (dict, list)):
+                    return None
+                return self._text(value)
+            if isinstance(value, (dict, list)):
+                return json.dumps(value, ensure_ascii=False)
             return value
         if name == "JSON_VALID" and len(args) == 1:
             value = self.evaluate(args[0], context, aliases=aliases)
+            if value is None:
+                return None
             try:
                 json.loads(self._text(value))
-                return True
+                return 1
             except (TypeError, ValueError):
-                return False
+                return 0
         if name == "JSON_TYPE" and len(args) == 1:
             value = self.evaluate(args[0], context, aliases=aliases)
+            if value is None:
+                return None
             try:
                 parsed = json.loads(self._text(value))
             except (TypeError, ValueError):
                 return None
             if parsed is None:
-                return "null"
+                return "NULL"
             if isinstance(parsed, bool):
-                return "true" if parsed else "false"
-            if isinstance(parsed, (int, float)):
-                return "number"
+                return "BOOLEAN"
+            if isinstance(parsed, int):
+                return "INTEGER"
+            if isinstance(parsed, float):
+                return "DOUBLE"
             if isinstance(parsed, str):
-                return "string"
+                return "STRING"
             if isinstance(parsed, list):
-                return "array"
-            return "object"
-        if name == "JSON_LENGTH" and len(args) == 1:
+                return "ARRAY"
+            return "OBJECT"
+        if name == "JSON_LENGTH" and len(args) in {1, 2}:
             value = self.evaluate(args[0], context, aliases=aliases)
+            if value is None:
+                return None
             try:
                 parsed = json.loads(self._text(value))
             except (TypeError, ValueError):
                 return None
-            return len(parsed) if isinstance(parsed, (dict, list, str)) else 1
+            if len(args) == 2:
+                path = self.evaluate(args[1], context, aliases=aliases)
+                parsed = self._json_lookup(parsed, path)
+                if parsed is None:
+                    return None
+            if isinstance(parsed, (dict, list)):
+                return len(parsed)
+            return 1
         if name == "CONCAT":
             values = [self.evaluate(argument, context, aliases=aliases) for argument in args]
             if self.dialect.plus_concat_null_on_null and any(value is None for value in values):
@@ -4089,6 +5083,17 @@ class Executor:
             return raw
 
         values = [self.evaluate(argument, context, aliases=aliases) for argument in args]
+
+        if name == "LIKE" and len(values) in {2, 3}:
+            if values[0] is None or values[1] is None:
+                return None
+            escape = self._text(values[2]) if len(values) == 3 and values[2] is not None else None
+            return 1 if like_match(
+                values[0],
+                values[1],
+                escape=escape,
+                case_insensitive=self.dialect.text_case_insensitive,
+            ) else 0
 
         callback = self.python_functions.get(name.upper())
         if callback is not None:
@@ -4116,7 +5121,11 @@ class Executor:
         if name in {"UPPER", "UCASE"} and len(values) == 1:
             return None if values[0] is None else self._text(values[0]).upper()
         if name in {"LENGTH", "LEN", "CHAR_LENGTH", "CHARACTER_LENGTH"} and len(values) == 1:
-            return None if values[0] is None else len(self._text(values[0]))
+            if values[0] is None:
+                return None
+            if isinstance(values[0], (bytes, bytearray)):
+                return len(values[0])
+            return len(self._text(values[0]))
         if name in {"TRIM", "BTRIM"} and len(values) == 1:
             return None if values[0] is None else self._text(values[0]).strip()
         if name == "LTRIM" and len(values) == 1:
@@ -4156,18 +5165,29 @@ class Executor:
         if name == "MOD" and len(values) == 2:
             if values[0] is None or values[1] is None:
                 return None
-            divisor = self._number(values[1])
-            if divisor == 0:
+            try:
+                left = Decimal(self._text(self._number(values[0])))
+                right = Decimal(self._text(self._number(values[1])))
+            except (ArithmeticError, ValueError):
                 return None
-            return self._number(values[0]) % divisor
+            if right == 0:
+                return None
+            return left % right
         if name in {"POWER", "POW"} and len(values) == 2:
             if values[0] is None or values[1] is None:
                 return None
-            return self._number(values[0]) ** self._number(values[1])
+            try:
+                result = float(self._number(values[0])) ** float(self._number(values[1]))
+            except OverflowError:
+                return float("inf")
+            except ZeroDivisionError:
+                return float("inf")
+            return float("nan") if isinstance(result, complex) else result
         if name == "SQRT" and len(values) == 1:
             if values[0] is None:
                 return None
-            return self._number(values[0]) ** Decimal("0.5")
+            number = float(self._number(values[0]))
+            return None if number < 0 else math.sqrt(number)
         if name == "GREATEST" and values:
             return _extreme(self, values, greatest=True)
         if name == "LEAST" and values:
@@ -4177,7 +5197,7 @@ class Executor:
 
     # --- value helpers ---------------------------------------------------
 
-    def _json_access(self, document: object, path: object, unquote: bool) -> object:
+    def _json_lookup(self, document: object, path: object) -> object:
         """Navigate a JSON document using a simple dot/bracket path."""
 
         if document is None:
@@ -4231,15 +5251,19 @@ class Executor:
                 if not isinstance(value, dict) or part not in value:
                     return None
                 value = value[part]
+        return value
+
+    def _json_access(self, document: object, path: object, unquote: bool) -> object:
+        value = self._json_lookup(document, path)
         if value is None:
             return None
         if unquote:
             if isinstance(value, str):
                 return value
             if isinstance(value, (dict, list)):
-                return json.dumps(value)
-            return str(value).lower() if isinstance(value, bool) else value
-        return json.dumps(value)
+                return json.dumps(value, ensure_ascii=False)
+            return value
+        return json.dumps(value, ensure_ascii=False)
 
     def _sequence_value(self, name: str, operation: str) -> int:
         """Advance or read a sequence and remember its last value."""
@@ -4498,7 +5522,7 @@ def _expression_info(expr: ast.Expr, name: str) -> ColumnInfo:
         return ColumnInfo(name, infer_db_type(expr.value))
     if isinstance(expr, ast.FunctionCall):
         upper = expr.name.upper()
-        if upper == "COUNT":
+        if upper in {"COUNT", "COUNT_BIG"}:
             return ColumnInfo(name, DbType.INT64)
         if upper in {"AVG", "SUM", "MIN", "MAX", "TOTAL"}:
             return ColumnInfo(name, DbType.DECIMAL)
@@ -4517,6 +5541,42 @@ def _column_info(column: ColumnDef) -> ColumnInfo:
         column.decimal_places,
         column.nullable,
     )
+
+
+def _pragma_type_name(column: ColumnDef) -> str:
+    """Return a SQLite-style declared type for PRAGMA table_info output."""
+
+    db_type = column.db_type
+    if db_type in {DbType.INT16, DbType.INT32}:
+        return "INTEGER"
+    if db_type in {DbType.INT64, DbType.UINT64}:
+        return "BIGINT"
+    if db_type is DbType.BOOLEAN:
+        return "BOOLEAN"
+    if db_type is DbType.DECIMAL:
+        if column.size is not None and column.decimal_places is not None:
+            return f"DECIMAL({column.size},{column.decimal_places})"
+        return "DECIMAL"
+    if db_type in {
+        DbType.STRING,
+        DbType.ANSI_STRING,
+        DbType.STRING_FIXED_LENGTH,
+        DbType.ANSI_STRING_FIXED_LENGTH,
+    }:
+        return f"VARCHAR({column.size})" if column.size else "TEXT"
+    if db_type is DbType.BINARY:
+        return "BLOB"
+    if db_type is DbType.DATE:
+        return "DATE"
+    if db_type in {DbType.DATETIME, DbType.DATETIME2}:
+        return "DATETIME"
+    if db_type is DbType.TIME:
+        return "TIME"
+    if db_type is DbType.DOUBLE:
+        return "DOUBLE"
+    if db_type is DbType.SINGLE:
+        return "REAL"
+    return column.db_type.name.upper()
 
 
 def _group_key(values: Sequence[object], case_insensitive: bool = True) -> tuple[object, ...]:
@@ -4541,6 +5601,76 @@ def _value_key(value: object, case_insensitive: bool = True) -> object:
         return ("bytes", bytes(value))
     text = str(value)
     return ("text", text.casefold() if case_insensitive else text)
+
+
+def _set_union_rows(
+    left: list[tuple[object, ...]],
+    right: list[tuple[object, ...]],
+    case_insensitive: bool,
+) -> list[tuple[object, ...]]:
+    seen: set[object] = set()
+    combined: list[tuple[object, ...]] = []
+    for row in [*left, *right]:
+        key = _row_key(row, case_insensitive)
+        if key in seen:
+            continue
+        seen.add(key)
+        combined.append(row)
+    return combined
+
+
+def _set_intersect_rows(
+    left: list[tuple[object, ...]],
+    right: list[tuple[object, ...]],
+    all_rows: bool,
+    case_insensitive: bool,
+) -> list[tuple[object, ...]]:
+    counts: dict[object, int] = {}
+    for row in right:
+        key = _row_key(row, case_insensitive)
+        counts[key] = counts.get(key, 0) + 1
+    result: list[tuple[object, ...]] = []
+    seen: set[object] = set()
+    for row in left:
+        key = _row_key(row, case_insensitive)
+        if all_rows:
+            if counts.get(key, 0) <= 0:
+                continue
+            counts[key] -= 1
+            result.append(row)
+            continue
+        if counts.get(key, 0) > 0 and key not in seen:
+            seen.add(key)
+            result.append(row)
+    return result
+
+
+def _set_except_rows(
+    left: list[tuple[object, ...]],
+    right: list[tuple[object, ...]],
+    all_rows: bool,
+    case_insensitive: bool,
+) -> list[tuple[object, ...]]:
+    counts: dict[object, int] = {}
+    for row in right:
+        key = _row_key(row, case_insensitive)
+        counts[key] = counts.get(key, 0) + 1
+    result: list[tuple[object, ...]] = []
+    seen: set[object] = set()
+    for row in left:
+        key = _row_key(row, case_insensitive)
+        remaining = counts.get(key, 0)
+        if all_rows:
+            if remaining > 0:
+                counts[key] = remaining - 1
+                continue
+            result.append(row)
+            continue
+        if remaining > 0 or key in seen:
+            continue
+        seen.add(key)
+        result.append(row)
+    return result
 
 
 def _distinct_values(values: Sequence[object], case_insensitive: bool = True) -> list[object]:
@@ -4572,26 +5702,29 @@ def _floor(value: object) -> object:
 
 
 def _round(value: object, digits: int, name: str) -> object:
+    truncate = name in {"TRUNC", "TRUNCATE"}
     if isinstance(value, int):
         if digits >= 0:
             return value
         factor = 10 ** (-digits)
         return int(value / factor) * factor
     if isinstance(value, Decimal):
-        if name == "TRUNCATE":
+        if truncate:
             return value.quantize(Decimal(1).scaleb(-digits), rounding="ROUND_DOWN")
         return value.quantize(Decimal(1).scaleb(-digits), rounding="ROUND_HALF_UP")
-    factor = 10 ** digits
-    if name == "TRUNCATE":
-        return int(value * factor) / factor
-    return round(value, digits)
+    quantum = Decimal(1).scaleb(-digits)
+    return float(
+        Decimal(str(value)).quantize(
+            quantum, rounding="ROUND_DOWN" if truncate else "ROUND_HALF_UP"
+        )
+    )
 
 
 def _extreme(executor: Executor, values: Sequence[object], *, greatest: bool) -> object:
     result = None
     for value in values:
         if value is None:
-            continue
+            return None
         if result is None:
             result = value
             continue

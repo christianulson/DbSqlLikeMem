@@ -98,6 +98,7 @@ KEYWORDS = frozenset({
     "EACH",
     "ELSE",
     "END",
+    "ESCAPE",
     "EXCEPT",
     "EXECUTE",
     "EXISTS",
@@ -162,6 +163,7 @@ KEYWORDS = frozenset({
     "PREVIOUS",
     "PRIMARY",
     "RECURSIVE",
+    "RECREATE",
     "REFERENCES",
     "REGEXP",
     "RELEASE",
@@ -295,6 +297,19 @@ def tokenize(
             newline = sql.find("\n", index + 1)
             index = length if newline < 0 else newline + 1
             continue
+
+        if char == "_" and (introducer := re.match(r"_[A-Za-z][A-Za-z0-9]*", sql[index:])):
+            quote_index = index + len(introducer.group(0))
+            if quote_index < length and sql[quote_index] in {"'", '"'}:
+                start = index
+                quote = sql[quote_index]
+                value, index = _read_quoted(
+                    sql, quote_index, quote, backslash_escapes
+                )
+                tokens.append(
+                    Token(TokenKind.STRING, value, sql[start:index], start, True)
+                )
+                continue
 
         if char == "'" or (
             char in "NnEeXx" and index + 1 < length and sql[index + 1] == "'"

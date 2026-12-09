@@ -31,12 +31,18 @@ class _NamedException(Exception):
 _NAME = r"[A-Za-z_][A-Za-z_0-9]*"
 
 
-def execute_procedural_block(executor: "Executor", body_sql: str) -> None:
+def execute_procedural_block(
+    executor: "Executor",
+    body_sql: str,
+    parameters: dict[str, object] | None = None,
+) -> None:
     """Execute DECLARE/SET/IF/WHILE/FOR statements and ordinary SQL."""
 
     from .executor import ParameterScope
 
-    variables: dict[str, object] = {}
+    variables: dict[str, object] = (
+        parameters if parameters is not None else {}
+    )
     scope = ParameterScope(variables)
     previous = executor.procedure_scope
     executor.procedure_scope = scope
@@ -128,7 +134,27 @@ def _execute_statement(executor, text: str, variables: dict, scope) -> None:
         _assign(executor, statement, variables, scope)
         return
 
-    executor.execute(parse(statement, executor.dialect))
+    _execute_statement_with_rowcount(executor, statement, variables)
+    return
+
+
+def _execute_statement_with_rowcount(executor, statement, variables) -> None:
+    """Execute one SQL statement and accumulate DML rowcount in the block."""
+
+    parsed = parse(statement, executor.dialect)
+    result = executor.execute(parsed)
+    if isinstance(
+        parsed,
+        (
+            ast.InsertStatement,
+            ast.UpdateStatement,
+            ast.DeleteStatement,
+            ast.MergeStatement,
+        ),
+    ):
+        variables["_block_rowcount"] = variables.get(
+            "_block_rowcount", 0
+        ) + max(0, result.rowcount)
 
 
 def _declare(executor, text: str, variables: dict, scope) -> None:

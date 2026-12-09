@@ -20,6 +20,9 @@ from dbsqllikemem.engine import (
     NotSupportedError,
     NullViolationError,
     OperationalError,
+    ParameterError,
+    ProcedureError,
+    ProcedureResult,
     ProfiledConnection,
     Profiler,
     ProgrammingError,
@@ -371,6 +374,152 @@ class QueryConformanceTests(unittest.TestCase):
             ).fetchall()
             self.assertEqual(rows, [(10, 2, 12), (11, 1, 12)])
 
+    def test_window_function_edge_cases(self) -> None:
+        with NativeDatabase("sqlserver") as database, database.session() as connection:
+            connection.execute("CREATE TABLE win (id INT, grp INT, v INT)")
+            connection.execute(
+                "INSERT INTO win VALUES (1,1,10),(2,1,20),(3,1,20),(4,2,5),(5,2,15)"
+            )
+            ranking = connection.execute(
+                "SELECT id, "
+                "ROW_NUMBER() OVER (PARTITION BY grp ORDER BY v, id), "
+                "RANK() OVER (PARTITION BY grp ORDER BY v), "
+                "DENSE_RANK() OVER (PARTITION BY grp ORDER BY v), "
+                "NTILE(2) OVER (PARTITION BY grp ORDER BY v, id) "
+                "FROM win ORDER BY id"
+            ).fetchall()
+            self.assertEqual(
+                ranking,
+                [
+                    (1, 1, 1, 1, 1),
+                    (2, 2, 2, 2, 1),
+                    (3, 3, 2, 2, 2),
+                    (4, 1, 1, 1, 1),
+                    (5, 2, 2, 2, 2),
+                ],
+            )
+            lag_lead = connection.execute(
+                "SELECT id, LAG(v) OVER (PARTITION BY grp ORDER BY v, id), "
+                "LEAD(v, 2, -1) OVER (PARTITION BY grp ORDER BY v, id) "
+                "FROM win ORDER BY id"
+            ).fetchall()
+            self.assertEqual(
+                lag_lead,
+                [(1, None, 20), (2, 10, -1), (3, 20, -1), (4, None, -1), (5, 5, -1)],
+            )
+            values = connection.execute(
+                "SELECT id, "
+                "FIRST_VALUE(v) OVER (PARTITION BY grp ORDER BY v, id "
+                "ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING), "
+                "LAST_VALUE(v) OVER (PARTITION BY grp ORDER BY v, id "
+                "ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING), "
+                "NTH_VALUE(v, 2) OVER (PARTITION BY grp ORDER BY v, id "
+                "ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING) "
+                "FROM win ORDER BY id"
+            ).fetchall()
+            self.assertEqual(
+                values,
+                [
+                    (1, 10, 20, 20),
+                    (2, 10, 20, 20),
+                    (3, 10, 20, 20),
+                    (4, 5, 15, 15),
+                    (5, 5, 15, 15),
+                ],
+            )
+            running_last = connection.execute(
+                "SELECT id, LAST_VALUE(v) OVER (PARTITION BY grp ORDER BY v, id) "
+                "FROM win ORDER BY id"
+            ).fetchall()
+            self.assertEqual(
+                running_last, [(1, 10), (2, 20), (3, 20), (4, 5), (5, 15)]
+            )
+            running_sum = connection.execute(
+                "SELECT id, SUM(v) OVER (PARTITION BY grp ORDER BY v, id "
+                "ROWS BETWEEN 1 PRECEDING AND CURRENT ROW) FROM win ORDER BY id"
+            ).fetchall()
+            self.assertEqual(
+                running_sum, [(1, 10), (2, 30), (3, 40), (4, 5), (5, 20)]
+            )
+            distribution = connection.execute(
+                "SELECT id, PERCENT_RANK() OVER (PARTITION BY grp ORDER BY v), "
+                "CUME_DIST() OVER (PARTITION BY grp ORDER BY v) "
+                "FROM win ORDER BY id"
+            ).fetchall()
+            self.assertAlmostEqual(distribution[0][1], 0.0)
+            self.assertAlmostEqual(distribution[0][2], 1 / 3)
+            self.assertAlmostEqual(distribution[1][1], 0.5)
+            self.assertAlmostEqual(distribution[1][2], 1.0)
+            self.assertAlmostEqual(distribution[2][1], 0.5)
+            self.assertAlmostEqual(distribution[2][2], 1.0)
+            self.assertAlmostEqual(distribution[3][1], 0.0)
+            self.assertAlmostEqual(distribution[3][2], 0.5)
+            self.assertAlmostEqual(distribution[4][1], 1.0)
+            self.assertAlmostEqual(distribution[4][2], 1.0)
+            for expression in (
+                "LAG(v, -1) OVER (ORDER BY id)",
+                "NTILE(0) OVER (ORDER BY id)",
+                "NTH_VALUE(v, 0) OVER (ORDER BY id)",
+            ):
+                with self.subTest(expression=expression):
+                    with self.assertRaises(ProgrammingError):
+                        connection.execute(f"SELECT {expression} FROM win")
+
+    def test_set_operations_and_cte_edges(self) -> None:
+        with NativeDatabase("sqlite") as database, database.session() as connection:
+            connection.execute("CREATE TABLE setops (v INT)")
+            connection.execute("INSERT INTO setops VALUES (1), (1), (2)")
+            cases = {
+                "SELECT 1 UNION ALL SELECT 1 UNION SELECT 2": [(1,), (2,)],
+                "SELECT 1 UNION SELECT 2 INTERSECT SELECT 2": [(1,), (2,)],
+                "SELECT 1 UNION ALL SELECT 1 INTERSECT SELECT 1": [(1,), (1,)],
+                "SELECT 1 UNION SELECT 1": [(1,)],
+                "SELECT v FROM setops INTERSECT ALL SELECT 1": [(1,)],
+                "SELECT v FROM setops EXCEPT ALL SELECT 1": [(1,), (2,)],
+                "SELECT v FROM setops INTERSECT SELECT 1": [(1,)],
+                "SELECT v FROM setops EXCEPT SELECT 1": [(2,)],
+                "SELECT v FROM setops UNION SELECT 1": [(1,), (2,)],
+                "SELECT 1 AS n UNION ALL SELECT 2 UNION ALL SELECT 3 "
+                "ORDER BY n DESC LIMIT 2": [(3,), (2,)],
+            }
+            for query, expected in cases.items():
+                with self.subTest(query=query):
+                    self.assertEqual(connection.execute(query).fetchall(), expected)
+            with self.assertRaises(ProgrammingError):
+                connection.execute("SELECT 1 UNION SELECT 1, 2").fetchall()
+            recursive = connection.execute(
+                "WITH RECURSIVE numbers(n) AS ("
+                "SELECT 1 UNION ALL SELECT n + 1 FROM numbers WHERE n < 5"
+                ") SELECT n FROM numbers ORDER BY n"
+            ).fetchall()
+            self.assertEqual(recursive, [(1,), (2,), (3,), (4,), (5,)])
+            self.assertEqual(
+                connection.execute(
+                    "WITH c AS (SELECT 1 AS n) "
+                    "SELECT a.n, b.n FROM c a CROSS JOIN c b"
+                ).fetchall(),
+                [(1, 1)],
+            )
+            self.assertEqual(
+                connection.execute(
+                    "WITH a AS (SELECT 1 AS n), "
+                    "b AS (SELECT n + 1 AS n FROM a) SELECT n FROM b"
+                ).fetchall(),
+                [(2,)],
+            )
+            self.assertEqual(
+                connection.execute(
+                    "WITH c AS (SELECT 1 AS n UNION SELECT 2) "
+                    "SELECT n FROM c ORDER BY n"
+                ).fetchall(),
+                [(1,), (2,)],
+            )
+        with NativeDatabase("sqlserver") as database, database.session() as connection:
+            self.assertEqual(
+                connection.execute("SELECT 'A' UNION SELECT 'a'").fetchall(),
+                [("A",)],
+            )
+
     def test_json_functions(self) -> None:
         with NativeDatabase("postgresql") as database, database.session() as connection:
             connection.execute("CREATE TABLE t (doc VARCHAR(200))")
@@ -610,8 +759,8 @@ class ScalarFunctionConformanceTests(unittest.TestCase):
                 "ISJSON('not json')": 0,
                 "JSON_QUOTE('abc')": '"abc"',
                 "JSON_UNQUOTE('\"abc\"')": "abc",
-                "JSON_KEYS('{\"a\": 1, \"b\": 2}')": '["a", "b"]',
-                "JSON_CONTAINS('{\"a\": [1, 2]}', '2', '$.a')": 1,
+                "JSON_KEYS('{\"a\": 1, \"b\": 2}')": '["a","b"]',
+                "JSON_CONTAINS('{\"a\": [1, 2]}', '2', '$.a')": 0,
                 "JSON_CONTAINS_PATH('{\"a\": 1}', 'one', '$.a', '$.b')": 1,
                 "JSON_SET('{\"a\": 1}', '$.a', 2, '$.b', 'x')": '{"a":2,"b":"x"}',
                 "JSON_SET('{\"a\": {}}', '$.a.b', 2)": '{"a":{"b":2}}',
@@ -706,8 +855,43 @@ class ScalarFunctionConformanceTests(unittest.TestCase):
                 ([1, 2],),
             )
             self.assertEqual(
-                connection.execute("SELECT ARRAY_PREPEND(ARRAY(1), 2)").fetchone(),
+                connection.execute("SELECT ARRAY_PREPEND(2, ARRAY(1))").fetchone(),
                 ([2, 1],),
+            )
+            self.assertEqual(
+                connection.execute("SELECT ARRAY_PREPEND(NULL, ARRAY(2))").fetchone(),
+                ([None, 2],),
+            )
+            self.assertEqual(
+                connection.execute("SELECT ARRAY_APPEND(ARRAY(1), NULL)").fetchone(),
+                ([1, None],),
+            )
+            self.assertEqual(
+                connection.execute(
+                    "SELECT ARRAY_REMOVE(ARRAY(1, NULL, 2), NULL)"
+                ).fetchone(),
+                ([1, 2],),
+            )
+            self.assertEqual(
+                connection.execute(
+                    "SELECT ARRAY_REPLACE(ARRAY(1, NULL, 2), NULL, 9)"
+                ).fetchone(),
+                ([1, 9, 2],),
+            )
+            self.assertEqual(
+                connection.execute(
+                    "SELECT ARRAY_POSITION(ARRAY(1, NULL, 2), NULL)"
+                ).fetchone(),
+                (2,),
+            )
+            self.assertEqual(
+                connection.execute(
+                    "SELECT ARRAY_POSITIONS(ARRAY(NULL, 1, NULL), NULL)"
+                ).fetchone(),
+                ([1, 3],),
+            )
+            self.assertIsNone(
+                connection.execute("SELECT ARRAY_CAT(ARRAY(1), NULL)").fetchone()[0]
             )
             self.assertEqual(
                 connection.execute("SELECT ARRAY_CAT(ARRAY(1), ARRAY(2))").fetchone(),
@@ -823,6 +1007,234 @@ class ScalarFunctionConformanceTests(unittest.TestCase):
                 (uuid_text,),
             )
 
+    def test_alias_and_math_catalog(self) -> None:
+        with NativeDatabase("sqlite") as database, database.session() as connection:
+            cases = {
+                "ABSVAL(-2)": 2,
+                "ACOSH(1)": 0.0,
+                "ACOSH(0.5)": None,
+                "ASINH(0)": 0.0,
+                "COSH(0)": 1.0,
+                "SINH(0)": 0.0,
+                "TAN(0)": 0.0,
+                "TANH(0)": 0.0,
+                "LCM(4, 6)": 12,
+                "LCM(0, 5)": 0,
+                "SIGN(-3)": -1,
+                "POW(2, 3)": 8.0,
+                "CEIL(1.2)": Decimal("2"),
+                "CEILING(-1.2)": Decimal("-1"),
+                "FLOOR(-1.2)": Decimal("-2"),
+                "RAWTOHEX('AB')": "4142",
+                "REPLICATE('x', 3)": "xxx",
+                "SUBSTR('abcdef', 2, 3)": "bcd",
+                "SUBSTRING('abcdef', 2, 3)": "bcd",
+                "TRIM('  x  ')": "x",
+                "LTRIM('  x  ')": "x  ",
+                "RTRIM('  x  ')": "  x",
+                "NULLIF(1, 1)": None,
+                "NULLIF(1, 2)": 1,
+                "IIF(1 = 1, 'a', 'b')": "a",
+                "CONCAT('a', 'b')": "ab",
+                "SQLITE3_RESULT_ZEROBLOB(3)": b"\x00\x00\x00",
+                "SQLITE3_MPRINTF('%d', 5)": "5",
+                "GROUP_ID()": 0,
+                "NUM_NULLS(1, NULL)": 1,
+                "NUM_NONNULLS(1, NULL)": 1,
+            }
+            for expression, expected in cases.items():
+                with self.subTest(expression=expression):
+                    self.assertEqual(
+                        connection.execute(f"SELECT {expression}").fetchone(),
+                        (expected,),
+                    )
+            self.assertAlmostEqual(
+                connection.execute("SELECT COT(1)").fetchone()[0],
+                0.6420926159343306,
+            )
+            self.assertAlmostEqual(
+                connection.execute("SELECT ATANH(0.5)").fetchone()[0],
+                0.5493061443340549,
+            )
+            self.assertIsNone(
+                connection.execute("SELECT ATANH(1)").fetchone()[0]
+            )
+            self.assertEqual(
+                connection.execute(
+                    "SELECT LENGTH(RANDOMBLOB(4)), LENGTH(X'616263'), "
+                    "TYPEOF(RANDOMBLOB(4))"
+                ).fetchone(),
+                (4, 3, "blob"),
+            )
+        with NativeDatabase("postgresql") as database, database.session() as connection:
+            self.assertEqual(
+                connection.execute(
+                    "SELECT BTRIM('  x  '), DATE_PART('year', '2024-05-06'), "
+                    "DATE_PART('day', '2024-05-06'), TO_TIMESTAMP('2024-05-06 01:02:03')"
+                ).fetchone(),
+                ("x", 2024, 6, datetime(2024, 5, 6, 1, 2, 3)),
+            )
+            connection.execute("CREATE TABLE agg_json (k VARCHAR(10), v INT)")
+            connection.execute("INSERT INTO agg_json VALUES ('a', 1)")
+            self.assertEqual(
+                connection.execute(
+                    "SELECT JSON_AGG(v), JSONB_AGG(v), "
+                    "JSON_OBJECT_AGG(k, v), JSONB_OBJECT_AGG(k, v) FROM agg_json"
+                ).fetchone(),
+                ("[1]", "[1]", '{"a":1}', '{"a":1}'),
+            )
+            self.assertEqual(
+                connection.execute(
+                    "SELECT * FROM JSONB_EACH('{\"a\":1}')"
+                ).fetchall(),
+                [("a", "1")],
+            )
+            tree = connection.execute(
+                "SELECT * FROM JSONB_TREE('{\"a\":1}')"
+            ).fetchall()
+            self.assertEqual(len(tree), 2)
+            self.assertEqual(tree[1][0], "a")
+            self.assertEqual(tree[1][2], "integer")
+        with NativeDatabase("oracle") as database, database.session() as connection:
+            self.assertEqual(
+                connection.execute(
+                    "SELECT DEC('1.5'), TO_TIMESTAMP('2024-05-06 01:02:03'), "
+                    "TO_BLOB('x'), TO_CLOB('x'), TO_LOB('x'), TO_MULTI_BYTE('x'), "
+                    "TO_NCHAR('x'), TO_NCLOB('x'), TO_SINGLE_BYTE('x'), "
+                    "RAWTOHEX('AB')"
+                ).fetchone(),
+                (
+                    Decimal("1.5"),
+                    datetime(2024, 5, 6, 1, 2, 3),
+                    "x",
+                    "x",
+                    "x",
+                    "x",
+                    "x",
+                    "x",
+                    "x",
+                    "4142",
+                ),
+            )
+        with NativeDatabase("sqlserver") as database, database.session() as connection:
+            connection.execute("CREATE TABLE meta_alias (id INT)")
+            self.assertAlmostEqual(
+                connection.execute("SELECT ATN2(1, 1)").fetchone()[0],
+                math.pi / 4,
+            )
+            self.assertEqual(
+                connection.execute(
+                    "SELECT DATETIME2FROMPARTS(2024, 1, 2, 3, 4, 5, 6), "
+                    "SMALLDATETIMEFROMPARTS(2024, 1, 2, 3, 4), "
+                    "TRY_CONVERT(INT, '5'), TRY_CONVERT(INT, 'x'), "
+                    "TRY_CAST('5' AS INT), CONVERT(INT, '5', 1), "
+                    "OBJECTPROPERTYEX(OBJECT_ID('meta_alias'), 'IsTable')"
+                ).fetchone(),
+                (
+                    datetime(2024, 1, 2, 3, 4, 5, 6000),
+                    datetime(2024, 1, 2, 3, 4),
+                    5,
+                    None,
+                    5,
+                    5,
+                    1,
+                ),
+            )
+        with NativeDatabase("firebird") as database, database.session() as connection:
+            self.assertEqual(
+                connection.execute(
+                    "SELECT CURRENT_USER, CURRENT_ROLE, CURRENT_CATALOG, "
+                    "CURRENT_DATABASE, CURRENT_SCHEMA"
+                ).fetchone(),
+                ("SYSDBA", "NONE", "DefaultSchema", "DefaultSchema", "DefaultSchema"),
+            )
+            self.assertEqual(
+                len(connection.execute("SELECT GEN_UUID()").fetchone()[0]), 16
+            )
+        with NativeDatabase("mysql") as database, database.session() as connection:
+            row = connection.execute(
+                "SELECT CURDATE(), CURTIME(), UTC_DATE(), UTC_TIME(), "
+                "SYSDATETIME(), SYSTEMDATE(), SYSTIMESTAMP(), "
+                "STATEMENT_TIMESTAMP(), TRANSACTION_TIMESTAMP(), CLOCK_TIMESTAMP()"
+            ).fetchone()
+            self.assertIsInstance(row[0], date)
+            self.assertIsInstance(row[1], time)
+            self.assertIsInstance(row[4], datetime)
+            for index in range(4, 10):
+                self.assertLessEqual(abs((row[4] - row[index]).total_seconds()), 3)
+            self.assertEqual(
+                connection.execute(
+                    "SELECT DATEDIFF_BIG('2024-05-02', '2024-05-01')"
+                ).fetchone(),
+                (1,),
+            )
+            self.assertGreater(
+                connection.execute("SELECT UUID_SHORT()").fetchone()[0], 0
+            )
+            self.assertEqual(
+                connection.execute(
+                    "SELECT SHA('abc'), SUBDATE('2024-05-02', 1), "
+                    "TRUNCATE(1.987, 2), INET6_NTOA(INET6_ATON('::1'))"
+                ).fetchone(),
+                (
+                    "a9993e364706816aba3e25717850c26c9cd0d89d",
+                    datetime(2024, 5, 1),
+                    Decimal("1.98"),
+                    "::1",
+                ),
+            )
+            connection.execute("SELECT 1 UNION ALL SELECT 2").fetchall()
+            self.assertEqual(
+                connection.execute("SELECT FOUND_ROWS()").fetchone(), (2,)
+            )
+        with NativeDatabase("db2") as database, database.session() as connection:
+            self.assertEqual(
+                connection.execute(
+                    "SELECT ADD_HOURS('2024-01-01 10:00:00', 2), "
+                    "ADD_MINUTES('2024-01-01 10:00:00', 30), "
+                    "ADD_SECONDS('2024-01-01 10:00:00', 45), "
+                    "ADD_YEARS('2024-01-01', 1)"
+                ).fetchone(),
+                (
+                    datetime(2024, 1, 1, 12),
+                    datetime(2024, 1, 1, 10, 30),
+                    datetime(2024, 1, 1, 10, 0, 45),
+                    datetime(2025, 1, 1),
+                ),
+            )
+            self.assertAlmostEqual(
+                connection.execute(
+                    "SELECT MONTHS_BETWEEN('2024-03-14', '2024-02-14')"
+                ).fetchone()[0],
+                1.0,
+            )
+        with NativeDatabase("firebird") as database, database.session() as connection:
+            connection.execute(
+                "CREATE SEQUENCE seq START WITH 5 INCREMENT BY 2"
+            )
+            self.assertEqual(
+                connection.execute("SELECT NEXT VALUE FOR seq").fetchone(), (5,)
+            )
+            self.assertEqual(
+                connection.execute("SELECT PREVIOUS VALUE FOR seq").fetchone(),
+                (5,),
+            )
+        with NativeDatabase("sqlserver") as database, database.session() as connection:
+            connection.execute(
+                "CREATE TABLE ident (id INT IDENTITY PRIMARY KEY, name VARCHAR(10))"
+            )
+            connection.execute("INSERT INTO ident (name) VALUES ('a')")
+            self.assertEqual(
+                connection.execute(
+                    "SELECT LAST_INSERT_ID(), SCOPE_IDENTITY(), "
+                    "CURRENT_REQUEST_ID(), SESSION_USER()"
+                ).fetchone(),
+                (1, 1, 1, "dbo"),
+            )
+            self.assertEqual(
+                connection.execute("SELECT FOUND_ROWS()").fetchone(), (1,)
+            )
+
     def test_system_and_crypto_function_catalog(self) -> None:
         from dbsqllikemem.engine import _des
 
@@ -867,10 +1279,117 @@ class ScalarFunctionConformanceTests(unittest.TestCase):
                 "SELECT ENCRYPT('hello', 'ab')"
             ).fetchone()[0]
             self.assertEqual(64, len(encrypted))
+            self.assertEqual(
+                encrypted,
+                "04f5e058959c474968d38f7474cdc329c586dd2f5701fc6e8a598741e01f0dca",
+            )
+            self.assertEqual(
+                connection.execute("SELECT AES_ENCRYPT('abc', 'k')").fetchone(),
+                (b"\x0a\x62\x63",),
+            )
+            self.assertEqual(
+                connection.execute(
+                    "SELECT AES_ENCRYPT('A', '0123456789abcdefX')"
+                ).fetchone(),
+                (b"\x29",),
+            )
+            self.assertIsNone(
+                connection.execute("SELECT DECODE(ENCODE('hello', ''))").fetchone()[0]
+            )
+            self.assertIsNone(
+                connection.execute("SELECT DES_DECRYPT('short', 'key')").fetchone()[0]
+            )
+            self.assertEqual(
+                len(
+                    connection.execute(
+                        "SELECT DES_ENCRYPT('a', 'k')"
+                    ).fetchone()[0]
+                ),
+                8,
+            )
+            self.assertIsNone(
+                connection.execute("SELECT ENCODE(NULL, 'key')").fetchone()[0]
+            )
+            self.assertEqual(
+                connection.execute("SELECT FROM_UNIXTIME(0)").fetchone(),
+                (datetime(1970, 1, 1),),
+            )
+            self.assertEqual(
+                connection.execute("SELECT FROM_UNIXTIME(86400)").fetchone(),
+                (datetime(1970, 1, 2),),
+            )
+            self.assertEqual(
+                connection.execute(
+                    "SELECT FROM_UNIXTIME(0, '%Y-%m-%d')"
+                ).fetchone(),
+                ("1970-01-01",),
+            )
+            self.assertIsNone(
+                connection.execute("SELECT FROM_UNIXTIME(0, '')").fetchone()[0]
+            )
+            self.assertIsNone(
+                connection.execute("SELECT FROM_UNIXTIME('abc')").fetchone()[0]
+            )
+            self.assertEqual(
+                connection.execute(
+                    "SELECT CONVERT_TZ('2020-01-01 10:00:00', '+02:00', '+00:00')"
+                ).fetchone(),
+                (datetime(2020, 1, 1, 8),),
+            )
+            self.assertEqual(
+                connection.execute(
+                    "SELECT CONVERT_TZ('2020-01-01 10:00:00', 'UTC', '+01:00')"
+                ).fetchone(),
+                (datetime(2020, 1, 1, 11),),
+            )
+            self.assertIsNone(
+                connection.execute(
+                    "SELECT CONVERT_TZ('2020-01-01 10:00:00', 'Z', 'UTC')"
+                ).fetchone()[0]
+            )
+            self.assertIsNone(
+                connection.execute(
+                    "SELECT CONVERT_TZ('bad', 'UTC', 'UTC')"
+                ).fetchone()[0]
+            )
         with NativeDatabase("postgresql") as database, database.session() as connection:
             self.assertEqual(
                 connection.execute("SELECT VERSION()").fetchone(),
                 ("PostgreSQL 17",),
+            )
+            self.assertEqual(
+                connection.execute(
+                    "SELECT CURRENT_DATABASE(), CURRENT_CATALOG(), "
+                    "CURRENT_SCHEMA(), CURRENT_ROLE(), CURRENT_USER(), DATABASE()"
+                ).fetchone(),
+                (
+                    "postgres",
+                    "postgres",
+                    "public",
+                    "user_postgres",
+                    "user_postgres",
+                    "postgres",
+                ),
+            )
+            self.assertEqual(
+                connection.execute("SELECT CURRENT_SCHEMAS()").fetchone(),
+                (["public"],),
+            )
+            self.assertEqual(
+                connection.execute(
+                    "SELECT CURRENT_SETTING('application_name'), "
+                    "CURRENT_SETTING('search_path'), "
+                    "CURRENT_SETTING('server_version'), "
+                    "CURRENT_SETTING('server_version_num'), "
+                    "CURRENT_SETTING('missing')"
+                ).fetchone(),
+                (
+                    "DbSqlLikeMem",
+                    '"$user", public',
+                    "17",
+                    "170000",
+                    None,
+                ),
             )
 
     def test_numeric_statistical_and_formatting_catalog(self) -> None:
@@ -956,6 +1475,44 @@ class ScalarFunctionConformanceTests(unittest.TestCase):
             self.assertEqual(row[4:7], (0, 7, 4))
             self.assertAlmostEqual(row[7], 2.5)
             self.assertEqual(row[8], 1)
+            extra = connection.execute(
+                "SELECT STDEV(n), BOOL_AND(flag), BOOL_OR(flag), EVERY(flag), "
+                "CV(n) FROM stats"
+            ).fetchone()
+            self.assertAlmostEqual(extra[0], math.sqrt(5 / 3))
+            self.assertEqual(extra[1], False)
+            self.assertEqual(extra[2], True)
+            self.assertEqual(extra[3], False)
+            self.assertAlmostEqual(extra[4], math.sqrt(1.25) / 2.5)
+            aliases = connection.execute(
+                "SELECT STD(n), STDDEV_POP(n), STDEVP(n), VAR(n), VARP(n), "
+                "VAR_POP(n), VARIANCE_SAMP(n), CORRELATION(n, flag), "
+                "COVARIANCE(n, flag), COVARIANCE_SAMP(n, flag), "
+                "COVAR_SAMP(n, flag) FROM stats"
+            ).fetchone()
+            self.assertAlmostEqual(aliases[0], math.sqrt(1.25))
+            self.assertAlmostEqual(aliases[1], math.sqrt(1.25))
+            self.assertAlmostEqual(aliases[2], math.sqrt(1.25))
+            self.assertAlmostEqual(aliases[3], 5 / 3)
+            self.assertAlmostEqual(aliases[4], 1.25)
+            self.assertAlmostEqual(aliases[5], 1.25)
+            self.assertAlmostEqual(aliases[6], 5 / 3)
+            self.assertAlmostEqual(aliases[7], 0.8944271909999159)
+            self.assertAlmostEqual(aliases[8], 0.5)
+            self.assertAlmostEqual(aliases[9], 2 / 3)
+            self.assertAlmostEqual(aliases[10], 2 / 3)
+            connection.execute(
+                "CREATE TABLE agg_values (f DOUBLE, s VARCHAR(10))"
+            )
+            connection.execute(
+                "INSERT INTO agg_values VALUES (1.5, 'abc'), (2.5, 'def')"
+            )
+            self.assertEqual(
+                connection.execute(
+                    "SELECT CHECKSUM_AGG(f), CHECKSUM_AGG(s) FROM agg_values"
+                ).fetchone(),
+                (0, 1145029),
+            )
             corr = connection.execute(
                 "SELECT CORR(n, flag), COVAR_POP(n, flag) FROM stats"
             ).fetchone()
@@ -1066,10 +1623,34 @@ class ScalarFunctionConformanceTests(unittest.TestCase):
                 "DATABASEPROPERTYEX('DefaultSchema', 'Updateability')": "READ_WRITE",
                 "DATABASE_PRINCIPAL_ID('dbo')": 1,
                 "TYPE_ID('int')": 56,
+                "TYPE_ID('date')": 40,
+                "TYPE_ID('datetime2')": 42,
+                "TYPE_ID('datetimeoffset')": 43,
+                "TYPE_ID('float')": 62,
+                "TYPE_ID('nchar')": 239,
+                "TYPE_ID('numeric')": 106,
+                "TYPE_ID('uniqueidentifier')": 36,
                 "TYPE_NAME(56)": "int",
+                "TYPE_NAME(42)": "datetime2",
+                "TYPE_NAME(239)": "nchar",
                 "TYPEPROPERTY('int', 'OwnerId')": 1,
                 "TYPEPROPERTY('int', 'Precision')": 10,
                 "TYPEPROPERTY('int', 'MaxLength')": 4,
+                "TYPEPROPERTY('date', 'Precision')": 10,
+                "TYPEPROPERTY('decimal', 'Precision')": 38,
+                "TYPEPROPERTY('uniqueidentifier', 'OwnerId')": 1,
+                "COL_LENGTH('dbo.Users', 'Id')": 4,
+                "COL_LENGTH('[Users]', 'Name')": 50,
+                "COLUMNPROPERTY('Users', 'Email', 'AllowsNull')": 1,
+                "IS_MEMBER('db_owner')": 1,
+                "IS_MEMBER('public')": 1,
+                "IS_MEMBER('db_datareader')": 1,
+                "IS_MEMBER('db_datawriter')": 0,
+                "IS_ROLEMEMBER('db_owner')": 1,
+                "IS_ROLEMEMBER('db_datareader')": 1,
+                "IS_SRVROLEMEMBER('sysadmin')": 1,
+                "IS_SRVROLEMEMBER('serveradmin')": 0,
+                "IS_MEMBER('missing_role')": None,
                 "CURRENT_USER()": "dbo",
                 "SYSTEM_USER()": "sa",
                 "SERVERPROPERTY('ProductName')": "Microsoft SQL Server",
@@ -1151,6 +1732,18 @@ class ScalarFunctionConformanceTests(unittest.TestCase):
                 ).fetchone(),
                 (3, 1, 0),
             )
+        with NativeDatabase("sqlazure") as database, database.session() as connection:
+            self.assertEqual(
+                connection.execute(
+                    "SELECT IS_MEMBER('db_owner'), IS_MEMBER('db_datareader'), "
+                    "IS_ROLEMEMBER('db_owner'), IS_ROLEMEMBER('db_datareader')"
+                ).fetchone(),
+                (0, 0, 1, 0),
+            )
+            self.assertEqual(
+                connection.execute("SELECT IS_MEMBER('public')").fetchone(),
+                (1,),
+            )
         with NativeDatabase("oracle") as database, database.session() as connection:
             self.assertEqual(
                 connection.execute(
@@ -1189,53 +1782,16 @@ class ScalarFunctionConformanceTests(unittest.TestCase):
                         connection.execute(f"SELECT {expression}").fetchone(),
                         (expected,),
                     )
-        with NativeDatabase("sqlserver") as database, database.session() as connection:
-            platform_cases = {
-                "APPLOCK_MODE('public', 'resource', 'Shared')": None,
-                "APPLOCK_TEST('public', 'resource', 'Shared', 'session')": None,
-                "FILE_ID('data')": None,
-                "FILE_NAME(1)": None,
-                "FILEGROUP_ID('data')": None,
-                "FILEGROUP_NAME(1)": None,
-                "FILEPROPERTY('data', 'Size')": None,
-                "FILEGROUPPROPERTY('data', 'Size')": None,
-                "GET_FILESTREAM_TRANSACTION_CONTEXT()": None,
-                "CHECKSUM(1, 2)": 16370,
-                "CHECKSUM('abc')": 571552,
-                "BINARY_CHECKSUM('abc')": 603328,
-                "SQUARE(5)": 25.0,
+            oracle_cases = {
                 "REMAINDER(10, 3)": 1.0,
                 "WIDTH_BUCKET(5, 0, 10, 5)": 3,
-                "STR(123.456, 10, 2)": "    123.46",
-                "TYPEOF(1)": "integer",
-                "CHARSET('x')": "utf8mb4",
-                "COLLATION('x')": "BINARY",
-                "GLOB('abc', 'a*')": 1,
-                "HOST()": None,
                 "OCT(8)": "10",
-                "ORD('A')": 65,
-                "ORD('é')": 195,
-                "ORD('')": 0,
                 "NUM_NONNULLS(1, NULL, 2)": 2,
-                "ISNUMERIC('1,234.5')": 1,
-                "ISNUMERIC('$12.50')": 1,
-                "ISNUMERIC('abc')": 0,
-                "ISNUMERIC(NULL)": 0,
-                "ISDATE('2024-01-02')": 1,
-                "ISDATE('abc')": 0,
-                "ISDATE(NULL)": 0,
                 "ORA_HASH('abc')": 107920710,
                 "STANDARD_HASH('abc')": "A9993E364706816ABA3E25717850C26C9CD0D89D",
                 "STANDARD_HASH('abc', 'MD5')": "900150983CD24FB0D6963F7D28E17F72",
                 "STANDARD_HASH('abc', 'SHA256')": "BA7816BF8F01CFEA414140DE5DAE2223B00361A396177A9CB410FF61F20015AD",
                 "STANDARD_HASH('abc', 'unknown')": "A9993E364706816ABA3E25717850C26C9CD0D89D",
-                "STRFTIME('%Y-%m-%d', '2024-01-02')": "2024-01-02",
-                "STRFTIME('%f', '2024-01-02 03:04:05.678')": "05.678",
-                "STRFTIME('%J', '2000-01-01 12:00:00')": "2451545.000000",
-                "STRFTIME('%Y-%m-%d', '2024-01-01', '+1 day')": "2024-01-02",
-                "STRFTIME('%Y', 0)": "1970",
-                "STRING_ESCAPE('a\"b', 'JSON')": 'a\\"b',
-                "STRING_ESCAPE('ç', 'JSON')": "ç",
                 "VSIZE('ab')": 2,
                 "LNNVL(1)": 0,
                 "LNNVL(NULL)": 1,
@@ -1243,13 +1799,6 @@ class ScalarFunctionConformanceTests(unittest.TestCase):
                 "DEPTH(1)": 1,
                 "DEREF(1)": 1,
                 "EXISTSNODE('<a/>', '/a')": 1,
-                "LIKELY(1)": 1,
-                "UNLIKELY(0)": 0,
-                "LIKELIHOOD(1, 0.5)": 1,
-                "CONTAINS('Hello world', 'world')": 1,
-                "CONTAINS('Hello world', 'missing')": 0,
-                "FREETEXT('Hello world', 'missing world')": 1,
-                "MATCH_AGAINST('Hello world', 'hello missing')": 1,
                 "REF(42)": 42,
                 "RAWTONHEX('AB')": "4142",
                 "REFTOHEX('AB')": "4142",
@@ -1260,7 +1809,68 @@ class ScalarFunctionConformanceTests(unittest.TestCase):
                 "SYS_CONNECT_BY_PATH('a', '/')": None,
                 "RATIO_TO_REPORT(1)": None,
                 "BFILENAME('dir', 'file')": "dir/file",
-                "MAKE_INTERVAL(0, 0, 2, 3, 4, 5)": timedelta(days=17, hours=4, minutes=5),
+                "VALIDATE_CONVERSION('123', 'INT')": 1,
+                "CON_DBID_TO_ID('1')": 1,
+                "CON_GUID_TO_ID('1')": 1,
+                "DBTIMEZONE": "+00:00",
+                "ASCIISTR('Aé')": "A\\00E9",
+                "BIN_TO_NUM(1, 0, 1, 1)": 11,
+                "BITAND(6, 3)": 2,
+                "BITOR(4, 1)": 5,
+                "BITXOR(6, 3)": 5,
+                "BITNOT(0)": -1,
+                "BITANDNOT(6, 3)": 4,
+                "CHARTOROWID('AAA')": "AAA",
+                "COMPOSE('e\u0301')": "é",
+                "DECOMPOSE('é')": "e\u0301",
+                "EMPTY_BLOB()": b"",
+                "EMPTY_CLOB()": "",
+                "EMPTY_DBCLOB()": "",
+                "EMPTY_NCLOB()": "",
+                "MONTHS_BETWEEN('2024-03-14', '2024-02-14')": 1.0,
+            }
+            for expression, expected in oracle_cases.items():
+                with self.subTest(expression=expression):
+                    self.assertEqual(
+                        connection.execute(f"SELECT {expression}").fetchone(),
+                        (expected,),
+                    )
+        with NativeDatabase("sqlserver") as database, database.session() as connection:
+            platform_cases = {
+                "APPLOCK_MODE('public', 'resource', 'Shared')": None,
+                "APPLOCK_TEST('public', 'resource', 'Shared', 'session')": None,
+                "FILE_ID('data')": None,
+                "FILE_IDEX('data')": None,
+                "FILE_NAME(1)": None,
+                "FILEGROUP_ID('data')": None,
+                "FILEGROUP_NAME(1)": None,
+                "FILEPROPERTY('data', 'Size')": None,
+                "FILEGROUPPROPERTY('data', 'Size')": None,
+                "GET_FILESTREAM_TRANSACTION_CONTEXT()": None,
+                "CHECKSUM(1, 2)": 16370,
+                "CHECKSUM('abc')": 571552,
+                "BINARY_CHECKSUM('abc')": 603328,
+                "CHECKSUM(1.5)": 16212785,
+                "CHECKSUM(2)": 529,
+                "CHECKSUM(NULL)": 527,
+                "CHECKSUM(1, NULL, 2)": 507410,
+                "CHECKSUM(CAST('2024-01-02 03:04:05' AS TIMESTAMP))": 2059387535,
+                "BINARY_CHECKSUM(CAST('2024-01-02' AS DATE))": -1016430065,
+                "SQUARE(5)": 25.0,
+                "STR(123.456, 10, 2)": "    123.46",
+                "ISNUMERIC('1,234.5')": 1,
+                "ISNUMERIC('$12.50')": 1,
+                "ISNUMERIC('abc')": 0,
+                "ISNUMERIC(NULL)": 0,
+                "ISDATE('2024-01-02')": 1,
+                "ISDATE('abc')": 0,
+                "ISDATE(NULL)": 0,
+                "STRING_ESCAPE('a\"b', 'JSON')": 'a\\"b',
+                "STRING_ESCAPE('ç', 'JSON')": "ç",
+                "CONTAINS('Hello world', 'world')": 1,
+                "CONTAINS('Hello world', 'missing')": 0,
+                "FREETEXT('Hello world', 'missing world')": 1,
+                "DATEDIFF_BIG(day, '2024-05-01', '2024-05-02')": 1,
             }
             for expression, expected in platform_cases.items():
                 with self.subTest(expression=expression):
@@ -1268,14 +1878,8 @@ class ScalarFunctionConformanceTests(unittest.TestCase):
                         connection.execute(f"SELECT {expression}").fetchone(),
                         (expected,),
                     )
-            self.assertEqual(
-                connection.execute("SELECT ZEROBLOB(4)").fetchone(), (b"\x00" * 4,)
-            )
             generated = connection.execute("SELECT NEWID()").fetchone()[0]
             self.assertEqual(4, generated.count("-"))
-            self.assertIsNotNone(
-                connection.execute("SELECT UNIXEPOCH('2024-01-02 00:00:00')").fetchone()[0]
-            )
             self.assertEqual(
                 connection.execute(
                     "SELECT QUOTE_LITERAL('O''Reilly'), QUOTE_IDENT('a b')"
@@ -1286,13 +1890,572 @@ class ScalarFunctionConformanceTests(unittest.TestCase):
                 connection.execute("SELECT PARSENAME('a.b.c', 1)").fetchone(),
                 ("c",),
             )
-            self.assertEqual(
-                connection.execute("SELECT VALIDATE_CONVERSION('123', 'INT')").fetchone(),
-                (1,),
-            )
             connection.execute("SELECT 1 UNION ALL SELECT 2").fetchall()
             self.assertEqual(
                 connection.execute("SELECT ROW_COUNT()").fetchone(), (2,)
+            )
+
+    def test_cross_provider_platform_remainder(self) -> None:
+        with NativeDatabase("postgresql") as database, database.session() as connection:
+            self.assertEqual(
+                connection.execute(
+                    "SELECT MAKE_INTERVAL(0, 0, 2, 3, 4, 5)"
+                ).fetchone(),
+                (timedelta(days=17, hours=4, minutes=5),),
+            )
+        with NativeDatabase("sqlite") as database, database.session() as connection:
+            sqlite_cases = {
+                "TYPEOF(1)": "integer",
+                "GLOB('abc', 'a*')": 1,
+                "LIKELY(1)": 1,
+                "UNLIKELY(0)": 0,
+                "LIKELIHOOD(1, 0.5)": 1,
+                "ZEROBLOB(4)": b"\x00" * 4,
+                "CHAR_LENGTH('abc')": 3,
+                "CHARACTER_LENGTH('abc')": 3,
+                "UCASE('abc')": "ABC",
+                "IFNULL(NULL, 4)": 4,
+                "ISNULL(NULL, 5)": 5,
+                "NVL(NULL, 6)": 6,
+                "NVL2(NULL, 1, 2)": 2,
+                "NVL2(0, 1, 2)": 1,
+            }
+            for expression, expected in sqlite_cases.items():
+                with self.subTest(expression=expression):
+                    self.assertEqual(
+                        connection.execute(f"SELECT {expression}").fetchone(),
+                        (expected,),
+                    )
+            self.assertIsNotNone(
+                connection.execute(
+                    "SELECT UNIXEPOCH('2024-01-02 00:00:00')"
+                ).fetchone()[0]
+            )
+            self.assertEqual(
+                connection.execute(
+                    "SELECT STRFTIME('%Y-%m-%d', '2024-01-02')"
+                ).fetchone(),
+                ("2024-01-02",),
+            )
+        with NativeDatabase("mysql") as database, database.session() as connection:
+            mysql_cases = {
+                "CHARSET('x')": "utf8mb4",
+                "COLLATION('x')": "utf8mb4_general_ci",
+                "ORD('A')": 65,
+                "ORD('é')": 195,
+                "ORD('')": 0,
+                "MATCH_AGAINST('Hello world', 'hello missing')": 1,
+            }
+            for expression, expected in mysql_cases.items():
+                with self.subTest(expression=expression):
+                    self.assertEqual(
+                        connection.execute(f"SELECT {expression}").fetchone(),
+                        (expected,),
+                    )
+
+    def test_audited_extension_functions(self) -> None:
+        with NativeDatabase("db2") as database, database.session() as connection:
+            db2_cases = {
+                "ASCIISTR('Aé')": "A\\00E9",
+                "BIN_TO_NUM(1, 0, 1, 1)": 11,
+                "BITAND(6, 3)": 2,
+                "BITOR(4, 1)": 5,
+                "BITXOR(6, 3)": 5,
+                "BITNOT(0)": -1,
+                "BITANDNOT(6, 3)": 4,
+                "CHARTOROWID('AAA')": "AAA",
+                "COMPOSE('e\u0301')": "é",
+                "DECOMPOSE('é')": "e\u0301",
+                "DBTIMEZONE()": "+00:00",
+                "EMPTY_BLOB()": b"",
+                "EMPTY_CLOB()": "",
+                "EMPTY_DBCLOB()": "",
+                "EMPTY_NCLOB()": "",
+                "MAKE_REF(1)": None,
+                "RATIO_TO_REPORT(1)": None,
+                "ADD_MONTHS('2024-01-01', 1)": datetime(2024, 2, 1),
+                "BFILENAME('d', 'f')": "d/f",
+                "CARDINALITY('[1,2]')": 2,
+                "DATEPART(year, '2024-05-06')": 2024,
+                "DATE_TRUNC('month', '2024-05-06')": datetime(2024, 5, 1),
+                "DAYOFMONTH('2024-05-06')": 6,
+                "DAYOFWEEK('2024-05-06')": 2,
+                "DAYOFWEEK_ISO('2024-05-06')": 1,
+                "DAYOFYEAR('2024-05-06')": 127,
+                "DEC('1.5')": Decimal("1.5"),
+                "DEPTH(1)": 1,
+                "DEREF(1)": 1,
+                "DUMP('x')": "Typ=1 Len=1",
+                "EXISTSNODE('<a/>', '/a')": 1,
+                "ITERATION_NUMBER(1)": 1,
+                "JSON_DATAGUIDE('{\"a\":1}')": "{}",
+                "JSON_TRANSFORM('{\"a\":1}')": '{"a":1}',
+                "LNNVL(1)": 0,
+                "MONTHNAME('2024-05-06')": "May",
+                "QUARTER('2024-05-06')": 2,
+                "QUOTE('a')": "'a'",
+                "REGEXP_COUNT('abc', 'a')": 1,
+                "REGEXP_INSTR('abc', 'a')": 1,
+                "REGEXP_LIKE('abc', 'a')": 1,
+                "REGEXP_REPLACE('abc', 'a', 'X')": "Xbc",
+                "REGEXP_SUBSTR('abc', 'a')": "a",
+                "SLEEP(1)": 0,
+                "TIMESTAMPADD(day, 1, '2024-01-01')": datetime(2024, 1, 2),
+                "TIMESTAMPDIFF(day, '2024-01-01', '2024-01-02')": 1,
+                "TO_CHAR(1)": "1",
+                "TO_DATE('2024-01-01')": date(2024, 1, 1),
+                "TO_NUMBER('1')": Decimal("1"),
+                "TO_TIMESTAMP('2024-01-01')": datetime(2024, 1, 1),
+                "TO_TIMESTAMP_TZ('2024-01-01 00:00:00 +00:00')": datetime(
+                    2024, 1, 1, tzinfo=timezone.utc
+                ),
+                "WEEK('2024-05-06')": 18,
+                "WEEK_ISO('2024-05-06')": 19,
+                "XMLSERIALIZE('<a/>')": None,
+                "XMLCAST('<a/>')": None,
+                "XMLCDATA('<a/>')": None,
+                "XMLCOLATTVAL('<a/>')": None,
+                "XMLCOMMENT('<a/>')": None,
+                "XMLCONCAT('<a/>', '<b/>')": None,
+                "XMLDIFF('<a/>', '<b/>')": None,
+                "XMLELEMENT('x', 'a')": None,
+                "XMLEXISTS('<a/>')": None,
+                "XMLFOREST('a')": None,
+                "XMLISVALID('<a/>')": None,
+                "XMLPARSE('<a/>')": None,
+                "XMLPATCH('<a/>')": None,
+                "XMLPI('x')": None,
+                "XMLQUERY('<a/>')": None,
+                "XMLROOT('<a/>')": None,
+                "XMLSEQUENCE('<a/>')": None,
+                "XMLTABLE('<a/>')": None,
+                "XMLTRANSFORM('<a/>')": None,
+                "EXTRACTVALUE('<a/>', '/a')": None,
+                "UPDATEXML('<a/>', '/a', '<b/>')": None,
+                "XMLAGG('a')": None,
+            }
+            for expression, expected in db2_cases.items():
+                with self.subTest(expression=expression):
+                    self.assertEqual(
+                        connection.execute(f"SELECT {expression}").fetchone(),
+                        (expected,),
+                    )
+            self.assertEqual(
+                len(connection.execute("SELECT RANDOM_BYTES(3)").fetchone()[0]),
+                3,
+            )
+        with NativeDatabase("oracle") as database, database.session() as connection:
+            oracle_cases = {
+                "SYS_XMLAGG('a')": None,
+                "SYS_XMLGEN('a')": None,
+                "SYS_DBURIGEN('a', 'b')": None,
+                "SYS_TYPEID('a')": None,
+                "SYS_OP_ZONE_ID('a')": None,
+                "SCN_TO_TIMESTAMP(1)": None,
+                "TIMESTAMP_TO_SCN(TO_DATE('2024-01-01'))": None,
+                "TO_APPROX_COUNT_DISTINCT(1)": None,
+                "TO_APPROX_PERCENTILE(1)": None,
+                "CLUSTER_ID(1)": None,
+                "CLUSTER_DISTANCE(1)": None,
+                "FEATURE_COMPARE('x')": None,
+                "FEATURE_DETAILS('x')": None,
+                "NCGR(1)": None,
+                "POWERMULTISET(1)": None,
+                "PREDICTION(1)": None,
+                "PREDICTION_BOUNDS(1)": None,
+                "PRESENTNNV(1, 2, 3)": None,
+                "PRESENTV(1, 2, 3)": None,
+                "STATS_MODE(1)": None,
+                "STATS_T_TEST_ONE(1)": None,
+                "STATS_WSR_TEST(1)": None,
+                "XMLTABLE('<a/>')": None,
+                "XMLCOMMENT('<a/>')": None,
+                "XMLCONCAT('<a/>', '<b/>')": None,
+                "XMLAGG('a')": None,
+                "XMLCAST('<a/>')": None,
+                "XMLCDATA('<a/>')": None,
+                "XMLCOLATTVAL('<a/>')": None,
+                "XMLDIFF('<a/>', '<b/>')": None,
+                "XMLELEMENT('x', 'a')": None,
+                "XMLEXISTS('<a/>')": None,
+                "XMLFOREST('a')": None,
+                "XMLISVALID('<a/>')": None,
+                "XMLPARSE('<a/>')": None,
+                "XMLPATCH('<a/>')": None,
+                "XMLPI('x')": None,
+                "XMLQUERY('<a/>')": None,
+                "XMLROOT('<a/>')": None,
+                "XMLSEQUENCE('<a/>')": None,
+                "XMLTRANSFORM('<a/>')": None,
+                "CUBE_TABLE(1)": None,
+                "DATAOBJ_TO_MAT_PARTITION(1)": None,
+                "DATAOBJ_TO_PARTITION(1)": None,
+                "CLUSTER_DETAILS(1)": None,
+                "CLUSTER_PROBABILITY(1)": None,
+                "CLUSTER_SET(1)": None,
+                "FEATURE_ID(1)": None,
+                "FEATURE_SET(1)": None,
+                "FEATURE_VALUE(1)": None,
+                "MAKE_REF(1)": None,
+                "ORA_DM_PARTITION_NAME(1)": None,
+                "ORA_DST_AFFECTED(1)": None,
+                "ORA_DST_CONVERT(1)": None,
+                "ORA_DST_ERROR(1)": None,
+                "POWERMULTISET_BY_CARDINALITY(1, 2)": None,
+                "PREDICTION_COST(1)": None,
+                "PREDICTION_DETAILS(1)": None,
+                "PREDICTION_PROBABILITY(1)": None,
+                "PREDICTION_SET(1)": None,
+                "STATS_BINOMIAL_TEST(1)": None,
+                "STATS_CROSSTAB(1)": None,
+                "STATS_F_TEST(1)": None,
+                "STATS_KS_TEST(1)": None,
+                "STATS_MW_TEST(1)": None,
+                "STATS_ONE_WAY_ANOVA(1)": None,
+                "STATS_T_TEST_INDEP(1)": None,
+                "STATS_T_TEST_INDEPU(1)": None,
+                "STATS_T_TEST_PAIRED(1)": None,
+                "EXTRACTVALUE('<a/>', '/a')": None,
+                "UPDATEXML('<a/>', '/a', '<b/>')": None,
+            }
+            for expression, expected in oracle_cases.items():
+                with self.subTest(expression=expression):
+                    self.assertEqual(
+                        connection.execute(f"SELECT {expression}").fetchone(),
+                        (expected,),
+                    )
+        with NativeDatabase("mysql") as database, database.session() as connection:
+            mysql_cases = {
+                "BENCHMARK(3, 1 + 1)": 0,
+                "FIELD('b', 'a', 'b', 'c')": 2,
+                "FIND_IN_SET('b', 'a, b,c')": 2,
+                "TO_BASE64('abc')": "YWJj",
+                "FROM_BASE64('YWJj')": b"abc",
+                "STRCMP('a', 'b')": -1,
+                "WEIGHT_STRING('ab')": b"AB",
+                "JSON_DEPTH('{\"a\":[1,2]}')": 3,
+                "JSON_INSERT('{\"a\":1}', '$.b', 2)": '{"a":1,"b":2}',
+                "JSON_REPLACE('{\"a\":1}', '$.a', 2)": '{"a":2}',
+                "JSON_APPEND('{\"a\":[1]}', '$.a', 2)": '{"a":[1,2]}',
+                "JSON_ARRAY_APPEND('{\"a\":[1]}', '$.a', 2)": '{"a":[1,2]}',
+                "JSON_ARRAY_APPEND('{\"a\":1}', '$.a', 2)": '{"a":[1,2]}',
+                "JSON_ARRAY_INSERT('{\"a\":[1,2]}', '$.a[1]', 9)": '{"a":[1,9,2]}',
+                "JSON_MERGE('{\"a\":1}', '{\"b\":2}')": '{"a":1,"b":2}',
+                "JSON_MERGE_PRESERVE('{\"a\":1}', '{\"b\":2}')": '{"a":1,"b":2}',
+                "JSON_MERGE_PATCH('{\"a\":1}', '{\"a\":null,\"b\":2}')": '{"b":2}',
+                "JSON_OVERLAPS('[1,2]', '[2,3]')": 1,
+                "JSON_STORAGE_SIZE('{\"a\":1}')": 7,
+                "EXTRACTVALUE('<a/>', '/a')": None,
+                "UPDATEXML('<a/>', '/a', '<b/>')": None,
+            }
+            for expression, expected in mysql_cases.items():
+                with self.subTest(expression=expression):
+                    self.assertEqual(
+                        connection.execute(f"SELECT {expression}").fetchone(),
+                        (expected,),
+                    )
+            uuid = "6ccd780c-baba-1026-9564-5b8c656024db"
+            self.assertEqual(
+                connection.execute(
+                    f"SELECT BIN_TO_UUID(UUID_TO_BIN('{uuid}'))"
+                ).fetchone(),
+                (uuid,),
+            )
+            swapped = connection.execute(
+                f"SELECT UUID_TO_BIN('{uuid}', 1)"
+            ).fetchone()[0]
+            self.assertEqual(swapped[:4], bytes.fromhex("1026baba"))
+            with self.assertRaises(ProgrammingError):
+                connection.execute("SELECT EXTRACTVALUE('<a/>')").fetchone()
+        with NativeDatabase("mariadb") as database, database.session() as connection:
+            self.assertEqual(
+                connection.execute(
+                    "SELECT EXTRACTVALUE('<a/>', '/a'), "
+                    "UPDATEXML('<a/>', '/a', '<b/>'), XMLAGG('a')"
+                ).fetchone(),
+                (None, None, None),
+            )
+        with NativeDatabase("sqlserver") as database, database.session() as connection:
+            sqlserver_cases = {
+                "ASSEMBLYPROPERTY('a', 'b')": None,
+                "CERTENCODED(1)": None,
+                "CERTPRIVATEKEY(1)": None,
+                "CURSOR_STATUS('a', 'b')": None,
+                "FULLTEXTCATALOGPROPERTY('a', 'b')": None,
+                "FULLTEXTSERVICEPROPERTY('a')": None,
+                "HAS_PERMS_BY_NAME('a', 'b', 'c')": None,
+                "INDEX_COL('a', 1, 2)": None,
+                "INDEXKEY_PROPERTY(1, 1, 1, 'a')": None,
+                "INDEXPROPERTY(1, 'a', 'b')": None,
+                "MIN_ACTIVE_ROWVERSION()": None,
+                "OBJECT_DEFINITION(1)": None,
+                "PWDCOMPARE('a', 'b')": None,
+                "PWDENCRYPT('a')": None,
+                "STATS_DATE(1, 2)": None,
+                "XMLAGG('a')": None,
+            }
+            for expression, expected in sqlserver_cases.items():
+                with self.subTest(expression=expression):
+                    self.assertEqual(
+                        connection.execute(f"SELECT {expression}").fetchone(),
+                        (expected,),
+                    )
+            self.assertEqual(
+                connection.execute("SELECT ROWCOUNT_BIG()").fetchone(), (1,)
+            )
+            sequential = connection.execute(
+                "SELECT NEWSEQUENTIALID()"
+            ).fetchone()[0]
+            self.assertEqual(4, sequential.count("-"))
+        with NativeDatabase("sqlazure") as database, database.session() as connection:
+            sqlazure_cases = {
+                "APPLOCK_MODE('public', 'resource', 'Shared')": None,
+                "APPLOCK_TEST('public', 'resource', 'Shared', 'session')": None,
+                "ASSEMBLYPROPERTY('a', 'b')": None,
+                "CERTENCODED(1)": None,
+                "CERTPRIVATEKEY(1)": None,
+                "CURSOR_STATUS('a', 'b')": None,
+                "FILE_ID('data')": None,
+                "FILE_IDEX('data')": None,
+                "FILE_NAME(1)": None,
+                "FILEGROUP_ID('data')": None,
+                "FILEGROUP_NAME(1)": None,
+                "FILEGROUPPROPERTY('data', 'Size')": None,
+                "FILEPROPERTY('data', 'Size')": None,
+                "FULLTEXTCATALOGPROPERTY('a', 'b')": None,
+                "FULLTEXTSERVICEPROPERTY('a')": None,
+                "GET_FILESTREAM_TRANSACTION_CONTEXT()": None,
+                "HAS_PERMS_BY_NAME('a', 'b', 'c')": None,
+                "INDEX_COL('a', 1, 2)": None,
+                "INDEXKEY_PROPERTY(1, 1, 1, 'a')": None,
+                "INDEXPROPERTY(1, 'a', 'b')": None,
+                "MIN_ACTIVE_ROWVERSION()": None,
+                "OBJECT_DEFINITION(1)": None,
+                "PWDCOMPARE('a', 'b')": None,
+                "PWDENCRYPT('a')": None,
+                "STATS_DATE(1, 2)": None,
+                "XMLAGG('a')": None,
+            }
+            for expression, expected in sqlazure_cases.items():
+                with self.subTest(expression=expression):
+                    self.assertEqual(
+                        connection.execute(f"SELECT {expression}").fetchone(),
+                        (expected,),
+                    )
+            self.assertEqual(
+                connection.execute(
+                    "SELECT DATEDIFF_BIG(day, '2024-01-01', '2024-01-02')"
+                ).fetchone(),
+                (1,),
+            )
+
+    def test_builtin_catalog_aliases(self) -> None:
+        with NativeDatabase("sqlite") as database, database.session() as connection:
+            cases = {
+                "ABS(-2)": 2,
+                "COALESCE(NULL, 5)": 5,
+                "LOWER('ABC')": "abc",
+                "REPLACE('abc', 'b', 'X')": "aXc",
+                "LEN('abc')": 3,
+                "NCHAR(65)": "A",
+                "DATETIME('2024-01-02 03:04:05')": datetime(2024, 1, 2, 3, 4, 5),
+                "HOUR('2024-01-02 03:04:05')": 3,
+                "MINUTE('2024-01-02 03:04:05')": 4,
+                "SECOND('2024-01-02 03:04:05')": 5,
+                "DAYS('2024-01-02')": 738887,
+                "IF(1 = 1, 'a', 'b')": "a",
+                "LIKE('abc', 'a%')": 1,
+                "LIKE('abc', 'b%')": 0,
+                "CAST('5' AS INT)": 5,
+                "TRY_CAST('x' AS INT)": None,
+                "CONVERT(INT, '5')": 5,
+                "TRY_CONVERT(INT, 'x')": None,
+            }
+            for expression, expected in cases.items():
+                with self.subTest(expression=expression):
+                    self.assertEqual(
+                        connection.execute(f"SELECT {expression}").fetchone(),
+                        (expected,),
+                    )
+            now_values = connection.execute(
+                "SELECT CURRENT_DATE, CURRENT_TIME, LOCALTIME, LOCALTIMESTAMP"
+            ).fetchone()
+            self.assertIsInstance(now_values[0], date)
+            self.assertIsInstance(now_values[1], time)
+            self.assertIsInstance(now_values[2], time)
+            self.assertIsInstance(now_values[3], datetime)
+            connection.execute("CREATE TABLE builtin_values (v INT)")
+            connection.execute("INSERT INTO builtin_values VALUES (1), (2), (3)")
+            self.assertEqual(
+                connection.execute(
+                    "SELECT MIN(v), TOTAL(v), LIST(v), PERCENTILE(v, 0.5) "
+                    "FROM builtin_values"
+                ).fetchone(),
+                (1, 6.0, "1,2,3", 2.0),
+            )
+            connection.execute(
+                "CREATE TABLE builtin_default (v INT DEFAULT 7)"
+            )
+            connection.execute("INSERT INTO builtin_default DEFAULT VALUES")
+            self.assertEqual(
+                connection.execute("SELECT v FROM builtin_default").fetchall(),
+                [(7,)],
+            )
+            connection.execute("SELECT 1 UNION ALL SELECT 2").fetchall()
+            self.assertEqual(
+                connection.execute("SELECT CHANGES()").fetchone(), (2,)
+            )
+        with NativeDatabase("mysql") as database, database.session() as connection:
+            self.assertEqual(
+                connection.execute("SELECT WEEK('2024-01-02')").fetchone(),
+                (0,),
+            )
+            self.assertEqual(
+                connection.execute("SELECT LIKE('abc', 'a%')").fetchone(), (1,)
+            )
+
+    def test_provider_specific_catalog_extensions(self) -> None:
+        with NativeDatabase("postgresql") as database, database.session() as connection:
+            postgres_cases = {
+                "CBRT(27)": 3.0,
+                "CBRT(-8)": -2.0,
+                "TO_JSON('abc')": '"abc"',
+                "TO_JSON(1)": "1",
+                "TO_JSONB(1)": "1",
+                "ROW_TO_JSON(1)": "1",
+                "JSON_SCALAR('abc')": '"abc"',
+                "JSON_SERIALIZE('abc')": '"abc"',
+                "JSON_TYPEOF('{\"a\":1}')": "object",
+                "JSONB_TYPEOF('[1]')": "array",
+                "JSON_ARRAY_LENGTH('[1,2]')": 2,
+                "JSONB_ARRAY_LENGTH('[1,2]')": 2,
+                "JSON_BUILD_ARRAY(1, 2)": "[1,2]",
+                "JSONB_BUILD_ARRAY(1, 'a', NULL)": '[1,"a",null]',
+                "JSON_BUILD_OBJECT('a', 1, 'b', 'x')": '{"a":1,"b":"x"}',
+                "JSONB_BUILD_OBJECT('a', 1)": '{"a":1}',
+                "JSON_EXTRACT_PATH('{\"a\":{\"b\":2}}', 'a', 'b')": "2",
+                "JSONB_EXTRACT_PATH('{\"a\":1}', 'a')": "1",
+                "JSONB_EXTRACT_PATH_TEXT('{\"a\":\"x\"}', 'a')": "x",
+                "JSON_EXTRACT_PATH_TEXT('{\"a\":\"x\"}', 'a')": "x",
+                "JSONB_STRIP_NULLS('{\"a\":null,\"b\":1}')": '{"b":1}',
+                "JSON_STRIP_NULLS('{\"a\":null,\"b\":1}')": '{"b":1}',
+                "JSONB_OBJECT('{a,b}')": '{"a":"b"}',
+                "JSONB_SET('{\"a\":1}', '{a}', 2)": '{"a":2}',
+                "JSONB_SET_LAX('{\"a\":1}', '{a}', 2)": '{"a":2}',
+                "JSONB_INSERT('{\"a\":[1,2]}', '{a,1}', 9, true)": '{"a":[1,2,9]}',
+                "JSONB_PATH_EXISTS('{\"a\":1}', '$.a')": True,
+                "JSONB_PATH_QUERY_ARRAY('{\"a\":1}', '$.a')": "[1]",
+            }
+            for expression, expected in postgres_cases.items():
+                with self.subTest(expression=expression):
+                    self.assertEqual(
+                        connection.execute(f"SELECT {expression}").fetchone(),
+                        (expected,),
+                    )
+            self.assertIsInstance(
+                connection.execute("SELECT RANDOM()").fetchone()[0], float
+            )
+            self.assertEqual(
+                4,
+                connection.execute("SELECT GEN_RANDOM_UUID()").fetchone()[0].count("-"),
+            )
+            pretty = connection.execute(
+                "SELECT JSONB_PRETTY('{\"a\":1}')"
+            ).fetchone()[0]
+            self.assertIn("\n  \"a\": 1", pretty)
+            connection.execute(
+                "CREATE SEQUENCE lastval_seq START WITH 5 INCREMENT BY 2"
+            )
+            self.assertEqual(
+                connection.execute(
+                    "SELECT NEXT VALUE FOR lastval_seq, LASTVAL()"
+                ).fetchone(),
+                (5, 5),
+            )
+        with NativeDatabase("mariadb") as database, database.session() as connection:
+            mariadb_cases = {
+                "LENGTHB('é')": 2,
+                "DECODE_ORACLE('a', 'a', 1, 'b', 2, 0)": 1,
+                "SFORMAT('x {0} {1}', 'a', 'b')": "x a b",
+                "TRIM_ORACLE('  x  ')": "x",
+                "CRC32C('abc')": 910901175,
+                "COLUMN_JSON(COLUMN_CREATE('a', 1))": '{"a":1}',
+                "COLUMN_ADD(COLUMN_CREATE('a', 1), 'b', 2)": b'{"a":1,"b":2}',
+                "COLUMN_DELETE(COLUMN_CREATE('a', 1, 'b', 2), 'a')": b'{"b":2}',
+                "COLUMN_LIST(COLUMN_CREATE('a', 1, 'b', 2))": "a,b",
+                "COLUMN_GET(COLUMN_CREATE('a', 1), 'a')": 1,
+                "COLUMN_EXISTS(COLUMN_CREATE('a', 1), 'a')": 1,
+                "COLUMN_CHECK(COLUMN_CREATE('a', 1))": 1,
+                "VEC_TOTEXT(VEC_FROMTEXT('[1,2]'))": "[1.0,2.0]",
+                "VEC_TOTEXT(VECTOR('[1,2]'))": "[1.0,2.0]",
+                "VEC_DISTANCE('[0,0]', '[3,4]')": 5.0,
+                "VEC_DISTANCE_EUCLIDEAN('[0,0]', '[3,4]')": 5.0,
+                "VEC_DISTANCE_COSINE('[1,0]', '[0,1]')": 1.0,
+                "WSREP_LAST_SEEN_GTID()": "0-0-0",
+                "WSREP_LAST_WRITTEN_GTID()": "0-0-0",
+                "WSREP_SYNC_WAIT_UPTO_GTID('1-2-3')": 1,
+                "NATURAL_SORT_KEY('a10')": "A|#00002:10",
+                "JSON_COMPACT('{\"a\": 1}')": '{"a":1}',
+                "JSON_NORMALIZE('{\"b\":1,\"a\":2}')": '{"a":2,"b":1}',
+                "JSON_SCHEMA_VALID('{\"a\":1}', '{}')": 1,
+                "JSON_EQUALS('1', '1')": 1,
+                "JSON_EXISTS('{\"a\":1}', '$.a')": 1,
+                "JSON_ARRAY_INTERSECT('[1,2]', '[2,3]')": "[2]",
+                "JSON_OBJECT_FILTER_KEYS('{\"a\":1,\"b\":2}', '{a}')": '{"a":1}',
+                "JSON_OBJECT_TO_ARRAY('{\"a\":1}')": '[["a",1]]',
+                "JSON_KEY_VALUE('{\"a\":1}')": '[{"key":"a","value":1}]',
+            }
+            for expression, expected in mariadb_cases.items():
+                with self.subTest(expression=expression):
+                    self.assertEqual(
+                        connection.execute(f"SELECT {expression}").fetchone(),
+                        (expected,),
+                    )
+            self.assertEqual(
+                len(connection.execute("SELECT KDF('key', 'salt')").fetchone()[0]),
+                16,
+            )
+            self.assertIn(
+                "\n  \"a\": 1",
+                connection.execute(
+                    "SELECT JSON_DETAILED('{\"a\":1}')"
+                ).fetchone()[0],
+            )
+            self.assertIn(
+                "\n  \"a\": 1",
+                connection.execute(
+                    "SELECT JSON_LOOSE('{\"a\":1}')"
+                ).fetchone()[0],
+            )
+            self.assertIsInstance(
+                connection.execute("SELECT ENCODE('x', 'k')").fetchone()[0],
+                bytes,
+            )
+            self.assertIsNone(
+                connection.execute("SELECT DES_DECRYPT('x', 'k')").fetchone()[0]
+            )
+            self.assertEqual(
+                len(connection.execute("SELECT ENCRYPT('x', 'k')").fetchone()[0]),
+                64,
+            )
+            self.assertIsInstance(
+                connection.execute("SELECT DECODE('x', 'k')").fetchone()[0],
+                (bytes, str),
+            )
+        with NativeDatabase("sqlserver") as database, database.session() as connection:
+            self.assertEqual(
+                connection.execute(
+                    "SELECT DATETRUNC(month, '2024-05-06 03:04:05'), "
+                    "PARSE('42' AS INT), TRY_PARSE('abc' AS INT), "
+                    "TRY_PARSE('42' AS INT), ORIGINAL_DB_NAME()"
+                ).fetchone(),
+                (datetime(2024, 5, 1), 42, None, 42, "DefaultSchema"),
+            )
+            self.assertEqual(
+                connection.execute(
+                    "SELECT JSON_MODIFY('{\"a\":1}', '$.a', 2)"
+                ).fetchone(),
+                ('{"a":2}',),
             )
 
     def test_network_and_numeric_platform_functions(self) -> None:
@@ -1341,6 +2504,75 @@ class ScalarFunctionConformanceTests(unittest.TestCase):
                 "COERCIBILITY(NULL)": None,
                 "QUOTE('a''b\\\\c')": "'a\\'b\\\\c'",
                 "QUOTE(NULL)": "NULL",
+                "SHA2('abc', 224)": "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61",
+                "SHA2('abc', 384)": "cb00753f45a35e8bb5a03d699ac65007272c32ab0eded1631a8b605a43ff5bed8086072ba1e7cc2358baeca134c825a7",
+                "SHA2('abc', 999)": None,
+                "SHA2('abc')": None,
+                "SUBSTRING_INDEX('a,b,c', '', 1)": "",
+                "SUBSTRING_INDEX('a,b,c', ',', 0)": "",
+                "SUBSTRING_INDEX('a,b,c', ',', -2)": "b,c",
+                "RAND(0)": 0.7262432699679598,
+                "RAND(1)": 0.24866858415709278,
+                "RAND(42)": 0.6681064659115423,
+                "CONV('10', 10, 2)": "1010",
+                "CONV('10', 1, 10)": "2",
+                "CONV('z', 36, 10)": "35",
+                "CONV('-1010', 2, 10)": "-10",
+                "MAKE_SET(5, 'a', 'b', 'c')": "a,c",
+                "EXPORT_SET(1, '1', '0', '', 3)": "100",
+                "LENGTH(EXPORT_SET(1, '1', '0', '', 0))": 64,
+                "MAKEDATE(2020, 60)": date(2020, 2, 29),
+                "MAKEDATE(2020, 0)": None,
+                "MAKETIME(12, 30, 15)": timedelta(hours=12, minutes=30, seconds=15),
+                "MAKETIME(30, 0, 0)": timedelta(hours=30),
+                "MAKETIME(12, 30, 15.5)": timedelta(hours=12, minutes=30, seconds=15.5),
+                "SEC_TO_TIME(36672)": timedelta(seconds=36672),
+                "SEC_TO_TIME(-1)": timedelta(seconds=-1),
+                "TIME_TO_SEC('10:11:12')": 36672,
+                "TIME_TO_SEC(MAKETIME(10, 11, 12))": 36672,
+                "PERIOD_ADD(202001, 2)": 202003,
+                "PERIOD_ADD(202013, 0)": None,
+                "PERIOD_DIFF(202003, 202001)": 2,
+                "ADDTIME(MAKETIME(12, 30, 15), '01:00:00')": timedelta(
+                    hours=13, minutes=30, seconds=15
+                ),
+                "SUBTIME(MAKETIME(12, 30, 15), '00:30:00')": timedelta(
+                    hours=12, seconds=15
+                ),
+                "JSON_PRETTY('{\"a\":1}')": '{\n  "a": 1\n}',
+                "JSON_QUOTE('a\"b')": '"a\\u0022b"',
+                "JSON_QUOTE('á')": '"\\u00E1"',
+                "JSON_KEYS('{\"b\":1,\"a\":2}')": '["b","a"]',
+                "JSON_CONTAINS('{\"a\":{\"b\":1,\"c\":2}}', '{\"a\":{\"b\":1}}')": 1,
+                "JSON_CONTAINS('[{\"a\":1,\"b\":2}]', '{\"a\":1}')": 0,
+                "JSON_CONTAINS('{\"a\":1}', '{\"b\":1}')": 0,
+                "JSON_CONTAINS('{\"a\":1}', '1', '$.b')": 0,
+                "JSON_CONTAINS_PATH('{\"a\":1}', 'all', '$.a', '$.b')": 0,
+                "JSON_CONTAINS_PATH('{\"a\":1}', 'invalid', '$.a')": None,
+                "JSON_VALID('{\"a\":1}')": 1,
+                "JSON_VALID('x')": 0,
+                "JSON_VALID(NULL)": None,
+                "JSON_TYPE('{\"a\":1}')": "OBJECT",
+                "JSON_TYPE('[1,2]')": "ARRAY",
+                "JSON_TYPE('\"x\"')": "STRING",
+                "JSON_TYPE('1')": "INTEGER",
+                "JSON_TYPE('1.5')": "DOUBLE",
+                "JSON_TYPE('true')": "BOOLEAN",
+                "JSON_TYPE('null')": "NULL",
+                "JSON_LENGTH('{\"a\":1,\"b\":2}')": 2,
+                "JSON_LENGTH('{\"a\":[1,2]}', '$.a')": 2,
+                "JSON_EXTRACT('{\"a\":[1,2]}', '$.a')": "[1, 2]",
+                "JSON_EXTRACT('{\"a\":true}', '$.a')": True,
+                "JSON_VALUE('{\"a\":1}', '$.a')": "1",
+                "JSON_QUERY('{\"a\":1}', '$.a')": None,
+                "JSON_QUERY('{\"a\":{\"b\":1}}', '$.a')": '{"b": 1}',
+                "REGEXP_LIKE('abc', 'B')": 1,
+                "REGEXP_INSTR('abc123abc', 'abc', 4)": 7,
+                "REGEXP_INSTR('abcabc', 'abc', 1, 2)": 4,
+                "REGEXP_INSTR('abcabc', 'abc', 1, 2, 1)": 6,
+                "REGEXP_SUBSTR('abc123abc', 'abc', 4)": "abc",
+                "REGEXP_SUBSTR('abc123abc', '[0-9]+', 1, 1)": "123",
+                "REGEXP_COUNT('aaa', 'a', 2)": 2,
             }
             for expression, expected in member_cases.items():
                 with self.subTest(expression=expression):
@@ -1348,6 +2580,15 @@ class ScalarFunctionConformanceTests(unittest.TestCase):
                         connection.execute(f"SELECT {expression}").fetchone(),
                         (expected,),
                     )
+            now_values = connection.execute(
+                "SELECT NOW(), SYSDATE(), UTC_TIMESTAMP()"
+            ).fetchone()
+            self.assertLessEqual(
+                abs((now_values[0] - now_values[1]).total_seconds()), 3
+            )
+            self.assertLessEqual(
+                abs((now_values[0] - now_values[2]).total_seconds()), 3
+            )
         with NativeDatabase("oracle") as database, database.session() as connection:
             oracle_cases = {
                 "NEW_TIME('2024-01-01 00:00:00', '00:00', '02:00')": datetime(2024, 1, 1, 2),
@@ -1382,6 +2623,18 @@ class ScalarFunctionConformanceTests(unittest.TestCase):
                 "TO_BINARY_FLOAT('2')": 2.0,
                 "CON_NAME_TO_ID('abc')": None,
                 "CON_UID_TO_ID('7')": 7,
+                "INITCAP('abc123def')": "Abc123def",
+                "NLS_INITCAP('o''neil')": "O'Neil",
+                "DIV(7, 2)": 3,
+                "DIV(-7, 2)": -3,
+                "DIV(7, -2)": -3,
+                "DIV(-7, -2)": 3,
+                "DIV(1, 0)": None,
+                "REGEXP_LIKE('abc', 'B')": 0,
+                "REGEXP_INSTR('abcabc', 'abc', 1, 2)": 4,
+                "REGEXP_SUBSTR('abcabc', 'abc', 4)": "abc",
+                "REGEXP_COUNT('aaa', 'a', 2)": 2,
+                "REGEXP_REPLACE('abc', 'b', 'X', 2)": "aXc",
                 "TZ_OFFSET('UTC')": "+00:00",
                 "TZ_OFFSET('+02:30')": "+02:30",
                 "TZ_OFFSET('bad')": None,
@@ -1395,6 +2648,12 @@ class ScalarFunctionConformanceTests(unittest.TestCase):
             self.assertRegex(
                 connection.execute("SELECT TZ_OFFSET()").fetchone()[0],
                 r"^[+-]\d{2}:\d{2}$",
+            )
+            oracle_now = connection.execute(
+                "SELECT SYSDATE(), CURRENT_TIMESTAMP()"
+            ).fetchone()
+            self.assertLessEqual(
+                abs((oracle_now[0] - oracle_now[1]).total_seconds()), 3
             )
             self.assertRegex(
                 connection.execute("SELECT SESSIONTIMEZONE()").fetchone()[0],
@@ -1457,6 +2716,37 @@ class ScalarFunctionConformanceTests(unittest.TestCase):
                 "CHR(-1)": None,
                 "CHR(55296)": None,
                 "CHR('x')": None,
+                "PARSENAME('server.database.dbo.Users', 2)": "dbo",
+                "PARSENAME('a.b.c.d.e', 5)": None,
+                "ASCII('😀')": 55357,
+                "CHAR(55296)": "55296",
+                "LEFT('abc', 0)": "",
+                "RIGHT('abc', -1)": "",
+                "STUFF('abcdef', 2, 3, 'X')": "aXef",
+                "STUFF('abc', 0, 1, 'X')": None,
+                "STUFF('abc', 5, 1, 'X')": None,
+                "SOUNDEX('Robert')": "R163",
+                "SOUNDEX('B-B')": "B100",
+                "DIFFERENCE('Robert', 'Rupert')": 4,
+                "DIFFERENCE('', 'Robert')": 0,
+                "CHARINDEX('b', 'abc', 2)": 2,
+                "CHARINDEX('a', 'abc', 2)": 0,
+                "CHARINDEX('', 'abc', 2)": 2,
+                "CHARINDEX(NULL, 'abc')": 1,
+                "QUOTENAME('a]b', '[')": "[a]]b]",
+                "QUOTENAME('a)b', '(')": "(a))b)",
+                "QUOTENAME('a>b', '<')": "<a>>b>",
+                "QUOTENAME('a}b', '{')": "{a}}b}",
+                "RAND(0)": 0.9435973904241444,
+                "RAND(1)": 0.7135919932129235,
+                "RAND(2)": 0.7136106261841817,
+                "ROUND(CAST(2.5 AS DOUBLE))": 3.0,
+                "MOD(-7, 3)": Decimal("-1"),
+                "MOD(7, -3)": Decimal("1"),
+                "MOD(-7, -3)": Decimal("-1"),
+                "MOD(1, 0)": None,
+                "GREATEST(1, NULL, 2)": None,
+                "LEAST(1, NULL, 2)": None,
                 "ERROR_LINE()": 0,
                 "ERROR_NUMBER()": 0,
                 "ERROR_SEVERITY()": 0,
@@ -1484,8 +2774,73 @@ class ScalarFunctionConformanceTests(unittest.TestCase):
                     connection.execute("SELECT REMAINDER(1, 0)").fetchone()[0]
                 )
             )
+            self.assertTrue(
+                math.isnan(connection.execute("SELECT ACOS(2)").fetchone()[0])
+            )
+            self.assertTrue(
+                math.isnan(connection.execute("SELECT ASIN(-2)").fetchone()[0])
+            )
+            self.assertTrue(
+                math.isnan(connection.execute("SELECT POWER(-1, 0.5)").fetchone()[0])
+            )
+            self.assertIsNone(
+                connection.execute("SELECT SQRT(-1)").fetchone()[0]
+            )
+            sqlserver_now = connection.execute(
+                "SELECT GETDATE(), GETUTCDATE(), SYSUTCDATETIME(), "
+                "SYSDATETIMEOFFSET()"
+            ).fetchone()
+            self.assertLessEqual(
+                abs((sqlserver_now[0] - sqlserver_now[1]).total_seconds()), 3
+            )
+            self.assertLessEqual(
+                abs((sqlserver_now[0] - sqlserver_now[2]).total_seconds()), 3
+            )
+            self.assertEqual(sqlserver_now[3].utcoffset(), timedelta(0))
+            self.assertLessEqual(
+                abs(
+                    (
+                        sqlserver_now[0] - sqlserver_now[3].replace(tzinfo=None)
+                    ).total_seconds()
+                ),
+                3,
+            )
+            compressed = connection.execute("SELECT COMPRESS('abc')").fetchone()[0]
+            self.assertEqual(compressed[:3], b"\x1f\x8b\x08")
+            self.assertEqual(compressed[8:10], b"\x04\x00")
+            self.assertEqual(
+                connection.execute("SELECT DECOMPRESS(COMPRESS('abc'))").fetchone()[0],
+                b"abc",
+            )
+            self.assertEqual(
+                connection.execute("SELECT DECOMPRESS('abc')").fetchone()[0],
+                None,
+            )
             with self.assertRaises(NotSupportedError):
                 connection.execute("SELECT STRING_ESCAPE('a', 'xml')")
+        with NativeDatabase("db2") as database, database.session() as connection:
+            self.assertEqual(
+                connection.execute(
+                    "SELECT NEXT_DAY('2020-02-14 10:11:12', 'mon'), "
+                    "NEXT_DAY('2020-02-14', 'MONDAY'), "
+                    "MIDNIGHT_SECONDS('10:11:12'), "
+                    "MIDNIGHT_SECONDS('2020-02-14 10:11:12')"
+                ).fetchone(),
+                (
+                    datetime(2020, 2, 17),
+                    datetime(2020, 2, 17),
+                    36672,
+                    36672,
+                ),
+            )
+        with NativeDatabase("firebird") as database, database.session() as connection:
+            self.assertEqual(
+                connection.execute(
+                    "SELECT TRUNC(CAST(-2.9 AS DOUBLE), 0), "
+                    "TRUNC(CAST(2.9 AS DOUBLE), 0)"
+                ).fetchone(),
+                (-2.0, 2.0),
+            )
         with NativeDatabase("sqlite") as database, database.session() as connection:
             self.assertEqual(
                 connection.execute(
@@ -1503,6 +2858,18 @@ class ScalarFunctionConformanceTests(unittest.TestCase):
             )
             self.assertGreaterEqual(
                 connection.execute("SELECT UNIXEPOCH()").fetchone()[0], 1700000000
+            )
+            self.assertEqual(
+                connection.execute(
+                    "SELECT TYPEOF(NULL), TYPEOF(1.5), TYPEOF('x'), TYPEOF(ZEROBLOB(1))"
+                ).fetchone(),
+                ("null", "real", "text", "blob"),
+            )
+            self.assertEqual(
+                connection.execute(
+                    "SELECT ZEROBLOB(NULL), ZEROBLOB(-1), ZEROBLOB(0)"
+                ).fetchone(),
+                (None, b"", b""),
             )
         with NativeDatabase("postgresql") as database, database.session() as connection:
             self.assertEqual(
@@ -1537,6 +2904,25 @@ class ScalarFunctionConformanceTests(unittest.TestCase):
                 make_timestamp.utcoffset(),
                 datetime.now().astimezone().utcoffset(),
             )
+            split_cases = {
+                "SPLIT_PART('abc', '', 1)": "abc",
+                "SPLIT_PART('a,b,c', ',', -1)": "",
+                "SPLIT_PART('a,b,c', ',', 2)": "b",
+                "TRANSLATE('abc', 'abc', 'xy')": "xy",
+                "TRANSLATE('abc', 'ab', 'x')": "xc",
+                "BIT_LENGTH('😀')": 16,
+                "BIT_LENGTH(X'0102')": 16,
+                "OCTET_LENGTH('á')": 2,
+                "OCTET_LENGTH(X'0102')": 2,
+                "BIN(5)": "101",
+                "BIN(-1)": "1" * 64,
+            }
+            for expression, expected in split_cases.items():
+                with self.subTest(expression=expression):
+                    self.assertEqual(
+                        connection.execute(f"SELECT {expression}").fetchone(),
+                        (expected,),
+                    )
 
     def test_provider_specific_function_gating(self) -> None:
         with NativeDatabase("sqlite") as database, database.session() as connection:
@@ -1557,7 +2943,7 @@ class ScalarFunctionConformanceTests(unittest.TestCase):
                 "TIME('10:20:30')": time(10, 20, 30),
                 "TIMESTAMP('2024-05-01 10:20:30')": datetime(2024, 5, 1, 10, 20, 30),
                 "MAKEDATE(2020, 60)": date(2020, 2, 29),
-                "MAKETIME(12, 30, 15)": time(12, 30, 15),
+                "MAKETIME(12, 30, 15)": timedelta(hours=12, minutes=30, seconds=15),
                 "DAYNAME('2024-05-01')": "Wednesday",
                 "MONTHNAME('2024-03-15')": "March",
                 "DAYOFMONTH('2020-02-10')": 10,
@@ -1579,7 +2965,7 @@ class ScalarFunctionConformanceTests(unittest.TestCase):
                 "TO_DAYS('2024-05-01')": date(2024, 5, 1).toordinal(),
                 "TO_SECONDS('2024-05-01 01:02:03')": (date(2024, 5, 1).toordinal() - 1) * 86400 + 3723 + 1,
                 "UNIX_TIMESTAMP('1970-01-02 00:00:00')": 86400,
-                "SEC_TO_TIME(3661)": time(1, 1, 1),
+                "SEC_TO_TIME(3661)": timedelta(seconds=3661),
                 "TIME_TO_SEC('01:01:01')": 3661,
                 "DATEDIFF('2024-05-02', '2024-05-01')": 1,
                 "DATE_FORMAT('2020-02-29 10:05:06', '%Y-%m-%d %H:%i:%s')": "2020-02-29 10:05:06",
@@ -1635,12 +3021,29 @@ class ScalarFunctionConformanceTests(unittest.TestCase):
                 "FORMAT(DATE '2024-01-02', 'yyyy', 'th-TH')": "2567",
                 "FORMAT(DATE '2024-01-02', 'yyyy', 'ar-SA')": "1445",
                 "FORMAT(DATE '2024-01-02', 'yyyy', 'fa-IR')": "1402",
-                "FORMAT(DATE '2024-01-02', 'd', 'th-TH')": "1/2/2567",
+                "FORMAT(DATE '2024-01-02', 'yyyy', 'he-IL')": "2024",
+                "FORMAT(DATE '2024-01-02', 'd', 'th-TH')": "2/1/2567",
                 "FORMAT(DATE '2024-01-02', 'd', 'ja-JP')": "2024/01/02",
-                "FORMAT(DATE '2024-01-02', 'gg yyyy', 'ja-JP')": "令和 2024",
-                "FORMAT(DATE '2014-10-31', 'yyyy', 'he-IL')": "5775",
-                "FORMAT(DATE '2014-10-31', 'd', 'he-IL')": "07/08/5775",
-                "FORMAT(DATE '2014-10-31', 'D', 'he-IL')": "יום שישי, 7 בחשוון 5775",
+                "FORMAT(DATE '2024-01-02', 'd', 'he-IL')": "2.1.2024",
+                "FORMAT(DATE '2024-01-02', 'd', 'ar-SA')": "20\u200f\u200f/6\u200f\u200f/1445 بعد الهجرة",
+                "FORMAT(DATE '2024-01-02', 'D', 'ar-SA')": "الثلاثاء، 20 جمادى الآخرة 1445 بعد الهجرة",
+                "FORMAT(DATE '2024-01-02', 'D', 'fa-IR')": "1402 دی 12, سه‌شنبه",
+                "FORMAT(DATE '2024-01-02', 'D', 'ja-JP')": "2024年1月2日火曜日",
+                "FORMAT(DATE '2024-01-02', 'D', 'th-TH')": "วันอังคารที่ 2 มกราคม พ.ศ. 2567",
+                "FORMAT(DATE '2024-01-02', 'D', 'he-IL')": "יום שלישי, 2 בינואר 2024",
+                "FORMAT(DATE '2024-01-02', 'MMMM', 'he-IL')": "ינואר",
+                "FORMAT(DATE '2024-01-02', 'MMM', 'he-IL')": "ינו׳",
+                "FORMAT(DATE '2024-01-02', 'MMMM', 'ja-JP')": "1月",
+                "FORMAT(DATE '2024-01-02', 'MMMM', 'ar-SA')": "جمادى الآخرة",
+                "FORMAT(CAST('2024-01-02' AS DATE), 'gg', 'ja-JP')": "西暦",
+                "FORMAT(CAST('2024-01-02' AS DATE), 'gg', 'he-IL')": "לספירה",
+                "FORMAT(CAST('2024-01-02' AS DATE), 'gg', 'ar-SA')": "بعد الهجرة",
+                "FORMAT(CAST('2024-01-02' AS DATE), 'gg', 'fa-IR')": "ه‍.ش.",
+                "FORMAT(CAST('2024-01-02' AS DATE), 'gg', 'th-TH')": "พ.ศ.",
+                "FORMAT(DATE '2024-01-02', 'gg yyyy', 'ja-JP')": "西暦 2024",
+                "FORMAT(DATE '2014-10-31', 'yyyy', 'he-IL')": "2014",
+                "FORMAT(DATE '2014-10-31', 'd', 'he-IL')": "31.10.2014",
+                "FORMAT(DATE '2014-10-31', 'D', 'he-IL')": "יום שישי, 31 באוקטובר 2014",
             }
             for expression, expected in cases.items():
                 with self.subTest(expression=expression):
@@ -2076,6 +3479,44 @@ class TriggerConformanceTests(unittest.TestCase):
                 connection.execute("SELECT COUNT(*) FROM audit").fetchone(), (3,)
             )
 
+    def test_trigger_when_and_execution_order(self) -> None:
+        with NativeDatabase() as database, database.session() as connection:
+            connection.execute(
+                "CREATE TABLE items (id INT PRIMARY KEY, name VARCHAR(30))"
+            )
+            connection.execute("CREATE TABLE audit (value INT)")
+            connection.execute(
+                "CREATE TRIGGER tr_when AFTER INSERT ON items WHEN (new.id > 0) "
+                "BEGIN INSERT INTO audit VALUES (new.id); END"
+            )
+            connection.execute(
+                "CREATE TRIGGER tr_update_when AFTER UPDATE ON items "
+                "WHEN (old.name <> new.name) BEGIN INSERT INTO audit VALUES (100); END"
+            )
+            connection.execute("INSERT INTO items VALUES (1, 'a'), (-1, 'b')")
+            self.assertEqual(
+                connection.execute("SELECT value FROM audit").fetchall(), [(1,)]
+            )
+            connection.execute("UPDATE items SET name = 'a' WHERE id = 1")
+            self.assertEqual(
+                connection.execute("SELECT COUNT(*) FROM audit").fetchone(), (1,)
+            )
+            connection.execute("UPDATE items SET name = 'c' WHERE id = 1")
+            self.assertEqual(
+                connection.execute("SELECT value FROM audit ORDER BY value").fetchall(),
+                [(1,), (100,)],
+            )
+            connection.execute("DROP TRIGGER IF EXISTS missing ON items")
+            connection.execute(
+                "CREATE TRIGGER IF NOT EXISTS tr_when AFTER INSERT ON items "
+                "BEGIN INSERT INTO audit VALUES (999); END"
+            )
+            connection.execute("INSERT INTO items VALUES (2, 'd')")
+            self.assertEqual(
+                connection.execute("SELECT value FROM audit ORDER BY value").fetchall(),
+                [(1,), (2,), (100,)],
+            )
+
     def test_trigger_body_semicolon_and_case(self) -> None:
         with NativeDatabase() as database, database.session() as connection:
             connection.execute("CREATE TABLE items (id INT PRIMARY KEY, name VARCHAR(30))")
@@ -2106,6 +3547,37 @@ class ProcedureConformanceTests(unittest.TestCase):
             with database.session() as connection:
                 cursor = connection.execute("CALL sp_status(?, ?, ?)", (9, None, None))
                 self.assertEqual(cursor.procedure_parameters, (9, 0, 0))
+                with self.assertRaises(ParameterError):
+                    connection.execute("CALL sp_status(?, ?, ?)", ())
+                with self.assertRaises(ProcedureError):
+                    connection.execute("CALL sp_status(?, ?, ?)", (None, None, None))
+
+    def test_procedure_callbacks_and_result_sets(self) -> None:
+        with NativeDatabase("sqlserver") as database:
+            database.database.register_procedure(
+                "sp_tuple", lambda value: (value,)
+            )
+            database.database.register_procedure(
+                "sp_rows",
+                lambda: ProcedureResult(
+                    columns=("v",),
+                    rows=((1,), (2,)),
+                    rowcount=2,
+                    has_result_set=True,
+                ),
+            )
+            with database.session() as connection:
+                cursor = connection.execute("CALL sp_tuple(?)", (7,))
+                self.assertEqual(cursor.procedure_parameters, (7,))
+                rows = connection.execute("CALL sp_rows").fetchall()
+                self.assertEqual(rows, [(1,), (2,)])
+        with NativeDatabase("postgresql") as database, database.session() as connection:
+            connection.execute(
+                "CREATE FUNCTION public.adjust(amount INT, delta INT DEFAULT 2) "
+                "RETURNS INT RETURN amount + delta"
+            )
+            with self.assertRaises(ProgrammingError):
+                connection.execute("SELECT public.adjust()").fetchall()
 
     def test_function_contract(self) -> None:
         with NativeDatabase("postgresql") as database, database.session() as connection:

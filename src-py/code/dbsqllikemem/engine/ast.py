@@ -97,6 +97,7 @@ class FunctionCall:
     name: str
     args: tuple["Expr", ...] = ()
     distinct: bool = False
+    filter: "Expr | None" = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -116,6 +117,7 @@ class Cast:
     type_name: str
     raw_args: str | None = None
     safe: bool = False
+    source: str = "CAST"
 
 
 @dataclass(frozen=True, slots=True)
@@ -299,6 +301,9 @@ class PivotSource:
     column: str
     values: tuple[str, ...]
     alias: str | None = None
+    value_aliases: tuple[str | None, ...] = ()
+    aggregates: tuple["FunctionCall", ...] = ()
+    aggregate_aliases: tuple[str | None, ...] = ()
 
     @property
     def effective_name(self) -> str:
@@ -316,6 +321,7 @@ class UnpivotSource:
     name_column: str
     columns: tuple[str, ...]
     alias: str | None = None
+    include_nulls: bool = False
 
     @property
     def effective_name(self) -> str:
@@ -365,8 +371,13 @@ class SelectStatement:
     limit: Expr | None = None
     offset: Expr | None = None
     distinct: bool = False
+    distinct_on: tuple[Expr, ...] = ()
+    grouping_sets: tuple[tuple[Expr, ...], ...] = ()
     ctes: tuple["Cte", ...] = ()
     for_json: str | None = None
+    locking: str | None = None
+    into: "TableSource | None" = None
+    calc_found_rows: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -389,6 +400,7 @@ class UnionStatement:
     limit: Expr | None = None
     offset: Expr | None = None
     ctes: tuple[Cte, ...] = ()
+    locking: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -406,6 +418,11 @@ class InsertStatement:
     on_duplicate_assignments: tuple[tuple[str, Expr], ...] = ()
     conflict_action: str | None = None
     partition_names: tuple[str, ...] = ()
+    ctes: tuple["Cte", ...] = ()
+    conflict_target_columns: tuple[str, ...] = ()
+    conflict_constraint: str | None = None
+    conflict_target_where: Expr | None = None
+    conflict_update_where: Expr | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -417,6 +434,9 @@ class UpdateStatement:
     where: Expr | None = None
     returning: tuple[SelectItem, ...] = ()
     from_source: TableSource | None = None
+    ctes: tuple["Cte", ...] = ()
+    leading_joins: tuple["Join", ...] = ()
+    from_joins: tuple["Join", ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -427,6 +447,8 @@ class DeleteStatement:
     where: Expr | None = None
     returning: tuple[SelectItem, ...] = ()
     using_source: TableSource | None = None
+    ctes: tuple["Cte", ...] = ()
+    delete_joins: tuple["Join", ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -439,6 +461,7 @@ class MergeClause:
     assignments: tuple[tuple[str, Expr], ...] = ()
     columns: tuple[str, ...] = ()
     values: tuple[Expr, ...] = ()
+    delete_condition: Expr | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -469,6 +492,26 @@ class FunctionParameterSpec:
 
 
 @dataclass(frozen=True, slots=True)
+class CreateProcedureStatement:
+    """Describe a CREATE PROCEDURE signature and body."""
+
+    name: str
+    parameters: tuple["FunctionParameterSpec", ...] = ()
+    out_parameters: tuple["FunctionParameterSpec", ...] = ()
+    body_sql: str = ""
+    or_replace: bool = False
+    if_not_exists: bool = False
+
+
+@dataclass(frozen=True, slots=True)
+class DropProcedureStatement:
+    """Describe a DROP PROCEDURE statement."""
+
+    name: str
+    if_exists: bool = False
+
+
+@dataclass(frozen=True, slots=True)
 class CreateFunctionStatement:
     """Describe a CREATE FUNCTION statement with a scalar body."""
 
@@ -492,6 +535,7 @@ class CreateTriggerStatement:
     body_sql: str
     when: Expr | None = None
     if_not_exists: bool = False
+    or_replace: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -508,6 +552,8 @@ class ExecuteBlockStatement:
     """Describe a procedural EXECUTE BLOCK body."""
 
     body_sql: str
+    parameters: tuple["FunctionParameterSpec", ...] = ()
+    returns: tuple["FunctionParameterSpec", ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -531,6 +577,8 @@ class PragmaStatement:
 
     name: str
     value: str | None = None
+    schema: str | None = None
+    argument: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -642,6 +690,7 @@ class CreateSequenceStatement:
     start: int = 1
     increment: int = 1
     if_not_exists: bool = False
+    owned_by: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -672,6 +721,7 @@ class CreateIndexStatement:
     columns: tuple[str, ...]
     unique: bool = False
     if_not_exists: bool = False
+    expressions: tuple[Expr, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -776,6 +826,7 @@ Statement = (
     | CreateSequenceStatement
     | CreateViewStatement
     | CreateIndexStatement
+    | CreateProcedureStatement
     | CreateFunctionStatement
     | CreateTriggerStatement
     | DropViewStatement
@@ -821,6 +872,7 @@ __all__ = [
     "CreateViewStatement",
     "CreateIndexStatement",
     "CreateFunctionStatement",
+    "CreateProcedureStatement",
     "CreateTriggerStatement",
     "DefaultValue",
     "DeleteStatement",
