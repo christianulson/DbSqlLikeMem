@@ -22,6 +22,8 @@ import os
 import random
 import re
 import struct
+import threading
+import time as time_module
 import unicodedata
 import uuid
 import zlib
@@ -31,6 +33,8 @@ from . import _des
 
 
 NOT_HANDLED = object()
+_UUID_SHORT_COUNTER = 0
+_UUID_SHORT_LOCK = threading.Lock()
 
 
 @dataclass(frozen=True, slots=True)
@@ -51,9 +55,12 @@ ALL_PROVIDERS = frozenset(
         "oracle",
         "firebird",
         "db2",
+        "auto",
     }
 )
+AUTO_PROVIDERS = frozenset({"auto"})
 MYSQL_PROVIDERS = frozenset({"mysql", "mariadb"})
+SQLITE_PROVIDERS = frozenset({"sqlite"})
 SQLSERVER_PROVIDERS = frozenset({"sqlserver", "sqlazure"})
 POSTGRES_PROVIDERS = frozenset({"postgresql"})
 ORACLE_PROVIDERS = frozenset({"oracle"})
@@ -237,7 +244,13 @@ def _apply_delta(moment: datetime, unit: str, amount: float) -> datetime:
         return _shift_months(moment, whole)
     if key in {"WEEK", "WEEKS", "WK", "WW"}:
         return moment + timedelta(weeks=whole)
-    if key in {"DAY", "DAYS", "DD", "D"}:
+    if key in {"ISO_WEEK", "ISOWK", "ISOWW"}:
+        raise errors.UnsupportedFeatureError(
+            "ISO_WEEK is not supported for DATEADD",
+            provider="sqlserver",
+            code=None,
+        )
+    if key in {"DAY", "DAYS", "DD", "D", "DAYOFYEAR", "DY", "Y", "WEEKDAY", "DW", "W"}:
         return moment + timedelta(days=whole)
     if key in {"HOUR", "HOURS", "HH"}:
         return moment + timedelta(hours=whole)
@@ -262,8 +275,18 @@ def _difference(start: datetime, end: datetime, unit: str) -> int:
     if key in {"MONTH", "MONTHS", "MM", "M"}:
         return (end.year - start.year) * 12 + end.month - start.month
     if key in {"WEEK", "WEEKS", "WK", "WW"}:
-        return delta.days // 7
-    if key in {"DAY", "DAYS", "DD", "D"}:
+        start_week = start.date() - timedelta(
+            days=(start.weekday() + 1) % 7
+        )
+        end_week = end.date() - timedelta(days=(end.weekday() + 1) % 7)
+        return (end_week - start_week).days // 7
+    if key in {"ISO_WEEK", "ISOWK", "ISOWW"}:
+        raise errors.UnsupportedFeatureError(
+            "ISO_WEEK is not supported for DATEDIFF",
+            provider="sqlserver",
+            code=None,
+        )
+    if key in {"DAY", "DAYS", "DD", "D", "DAYOFYEAR", "DY", "Y", "WEEKDAY", "DW", "W"}:
         return delta.days
     if key in {"HOUR", "HOURS", "HH"}:
         return int(delta.total_seconds() // 3600)
@@ -1592,7 +1615,9 @@ def _platform_function(name: str, values: tuple[object, ...]) -> object:
         if not values:
             return 0
         return hash_value - 0x100000000 if hash_value >= 0x80000000 else hash_value
-    if name in {"NEWID", "NEWSEQUENTIALID", "SYS_GUID"}:
+    if name == "NEWSEQUENTIALID":
+        return str(uuid.uuid1())
+    if name in {"NEWID", "SYS_GUID"}:
         return str(uuid.uuid4())
     if name in {"SQLITE3_RESULT_ZEROBLOB", "ZEROBLOB"}:
         if not values or values[0] is None:
@@ -1770,7 +1795,9 @@ def _platform_function(name: str, values: tuple[object, ...]) -> object:
             parts = [int(_number(value)) for value in values[:10]]
             base = datetime(
                 parts[0], parts[1], parts[2], parts[3], parts[4], parts[5]
-            ) + timedelta(microseconds=parts[6])
+            ) + timedelta(
+                microseconds=_fraction_microseconds(parts[6], parts[9])
+            )
             offset = timedelta(minutes=parts[7] * 60 + parts[8])
             return base.replace(tzinfo=timezone(offset))
         except (TypeError, ValueError, OverflowError):
@@ -2050,6 +2077,13 @@ def _evaluate_regex(
     scoped = source[start_index:]
     try:
         compiled = re.compile(pattern, flags)
+        if name == "REGEXP_MATCH" and provider in POSTGRES_PROVIDERS:
+            match = compiled.search(source)
+            if match is None:
+                return None
+            if match.re.groups:
+                return [match.group(index) for index in range(1, match.re.groups + 1)]
+            return [match.group(0)]
         if name in {"REGEXP_LIKE", "REGEXP_MATCH"}:
             return 1 if compiled.search(scoped) else 0
         if name == "REGEXP_COUNT":
@@ -2085,12 +2119,52 @@ def _evaluate_regex(
         return None
 
 
+def _conditional_decode(values: tuple[object, ...]) -> object:
+    """Evaluate Oracle/DB2 conditional DECODE semantics."""
+
+    if len(values) < 3:
+        return None
+    candidate = values[0]
+    pairs = (len(values) - 1) // 2
+    for index in range(pairs):
+        if candidate == values[1 + index * 2]:
+            return values[2 + index * 2]
+    return values[-1] if (len(values) - 1) % 2 == 1 else None
+
+
+def _db2_conversion_function(name: str, values: tuple[object, ...]) -> object:
+    """Convert values through DB2's type-named scalar functions."""
+
+    if not values or values[0] is None:
+        return None
+    value = values[0]
+    try:
+        if name in {"BIGINT", "INT", "INTEGER", "SMALLINT"}:
+            return int(_number(value))
+        if name == "DECIMAL":
+            return Decimal(_text(value).strip())
+        if name in {
+            "DOUBLE",
+            "FLOAT",
+            "REAL",
+            "DOUBLE_PRECISION",
+            "FLOAT4",
+            "FLOAT8",
+        }:
+            return float(_number(value))
+        return _text(value)
+    except (TypeError, ValueError, ArithmeticError):
+        return None
+
+
 def _regex_and_misc_function(name: str, values: tuple[object, ...]) -> object:
     if name in {"RANDOM_BYTES", "RANDOMBLOB"}:
         if _null_values(values, 1):
             return None
         return os.urandom(max(0, int(_number(values[0]))))
     if name in {"SLEEP"}:
+        if any(value is None for value in values):
+            return None
         return 0
     if name == "QUOTE":
         if not values or values[0] is None:
@@ -3365,6 +3439,41 @@ def _json_read_segments(document: object, segments: list[str]) -> object:
     return current
 
 
+def _json_delete_segments(document: object, segments: list[str]) -> object:
+    if not segments:
+        return NOT_HANDLED
+    segment, rest = segments[0], segments[1:]
+    if isinstance(document, dict):
+        if segment not in document:
+            return NOT_HANDLED
+        container = dict(document)
+        if not rest:
+            container.pop(segment, None)
+            return container
+        child = _json_delete_segments(container[segment], rest)
+        if child is NOT_HANDLED:
+            return NOT_HANDLED
+        container[segment] = child
+        return container
+    if isinstance(document, list):
+        try:
+            index = int(segment)
+        except ValueError:
+            return NOT_HANDLED
+        if not 0 <= index < len(document):
+            return NOT_HANDLED
+        container = list(document)
+        if not rest:
+            container.pop(index)
+            return container
+        child = _json_delete_segments(container[index], rest)
+        if child is NOT_HANDLED:
+            return NOT_HANDLED
+        container[index] = child
+        return container
+    return NOT_HANDLED
+
+
 def _json_write_segments(
     document: object, segments: list[str], position: int, new_value: object
 ) -> object:
@@ -3518,6 +3627,14 @@ def _postgres_json_function(name: str, values: tuple[object, ...]) -> object:
         create_if_missing = len(values) < 4 or bool(values[3])
         if not create_if_missing and _json_read_segments(document, segments) is NOT_HANDLED:
             return _json_compact(document)
+        delete_key = (
+            len(values) >= 5
+            and values[4] is not None
+            and _text(values[4]).casefold() == "delete_key"
+        )
+        if name == "JSONB_SET_LAX" and delete_key and values[2] is None:
+            removed = _json_delete_segments(document, segments)
+            return _json_compact(document if removed is NOT_HANDLED else removed)
         updated = _json_write_segments(document, segments, 0, values[2])
         return None if updated is NOT_HANDLED else _json_compact(updated)
     if name == "JSONB_INSERT":
@@ -3574,11 +3691,68 @@ def _postgres_json_function(name: str, values: tuple[object, ...]) -> object:
         document = _json_load(values[0])
         if document is NOT_HANDLED:
             return None
-        tokens = _json_path_tokens(values[1])
+        path = _text(values[1]).strip()
+        append = False
+        strict = False
+        if path.casefold().startswith("append "):
+            append = True
+            path = path[7:].lstrip()
+        if path.casefold().startswith("strict "):
+            strict = True
+            path = path[7:].lstrip()
+        tokens = _json_path_tokens(path)
         if tokens is None:
             return None
-        updated = _json_set_path(document, tokens, 0, values[2])
-        return _json_compact(updated)
+        exists = True
+        existing: object = document
+        for kind, key in tokens:
+            if kind == "key":
+                if not isinstance(existing, dict) or key not in existing:
+                    exists = False
+                    break
+                existing = existing[key]
+            else:
+                if not isinstance(existing, list) or int(key) >= len(existing):
+                    exists = False
+                    break
+                existing = existing[int(key)]
+        if append:
+            if not exists or not isinstance(existing, list):
+                if strict:
+                    raise errors.ProgrammingError(
+                        f"JSON_MODIFY strict path '{_text(values[1])}' "
+                        "was not found in the JSON payload."
+                    )
+                return _json_compact(document)
+            return _json_compact(
+                _json_set_path(document, tokens, 0, [*existing, values[2]])
+            )
+        if values[2] is None:
+            if strict:
+                if not exists:
+                    raise errors.ProgrammingError(
+                        f"JSON_MODIFY strict path '{_text(values[1])}' "
+                        "was not found in the JSON payload."
+                    )
+                if not tokens:
+                    return None
+                return _json_compact(_json_set_path(document, tokens, 0, None))
+            if exists and tokens:
+                return _json_compact(_json_remove_path(document, tokens, 0))
+            return _json_compact(document)
+        if strict and not exists:
+            raise errors.ProgrammingError(
+                f"JSON_MODIFY strict path '{_text(values[1])}' "
+                "was not found in the JSON payload."
+            )
+        if not tokens:
+            if strict:
+                raise errors.ProgrammingError(
+                    f"JSON_MODIFY strict path '{_text(values[1])}' "
+                    "was not found in the JSON payload."
+                )
+            return _json_compact(document)
+        return _json_compact(_json_set_path(document, tokens, 0, values[2]))
     return NOT_HANDLED
 
 
@@ -3924,7 +4098,17 @@ def _binary_function(name: str, values: tuple[object, ...]) -> object:
         except zlib.error:
             return None
         return len(data) if name == "UNCOMPRESSED_LENGTH" else data
-    if name in {"HEX", "TO_HEX"}:
+    if name == "TO_HEX":
+        if _null_values(values, 1):
+            return None
+        try:
+            number = int(_number(values[0]))
+        except (TypeError, ValueError):
+            return _text(values[0]).encode("utf-8").hex().lower()
+        if number < 0:
+            number &= 0xFFFFFFFFFFFFFFFF
+        return format(number, "x")
+    if name == "HEX":
         if _null_values(values, 1):
             return None
         if isinstance(values[0], bytes):
@@ -3961,6 +4145,23 @@ def _xor_key_bytes(key: bytes, length: int) -> bytes:
 
 
 def _crypto_function(name: str, values: tuple[object, ...]) -> object:
+    if name == "DECODE" and len(values) == 2:
+        format_name = _text(values[1]).casefold()
+        if format_name in {"hex", "base64"}:
+            try:
+                text = _text(values[0])
+                if format_name == "hex":
+                    return bytes.fromhex(text)
+                return base64.b64decode(text)
+            except (TypeError, ValueError):
+                return None
+    if name == "DECODE" and len(values) >= 3:
+        candidate = values[0]
+        pairs = (len(values) - 1) // 2
+        for index in range(pairs):
+            if candidate == values[1 + index * 2]:
+                return values[2 + index * 2]
+        return values[-1] if (len(values) - 1) % 2 == 1 else None
     if name == "ENCRYPT":
         if _null_values(values, 1):
             return None
@@ -4197,11 +4398,117 @@ def _mysql_xml_function(name: str, values: tuple[object, ...]) -> object:
     return NOT_HANDLED
 
 
+def _firebird_hash64(payload: bytes) -> int:
+    """Compute the 64-bit hash used by Firebird ``HASH``."""
+
+    high_bits_mask = 0xF000000000000000
+    value = 0
+    for byte in payload:
+        value = ((value << 4) + byte) & 0xFFFFFFFFFFFFFFFF
+        high = value & high_bits_mask
+        if high:
+            value ^= high >> 56
+            value &= ~high
+    return value - (1 << 64) if value >= (1 << 63) else value
+
+
+def _firebird_scalar_function(name: str, values: tuple[object, ...]) -> object:
+    """Evaluate Firebird-only scalar helpers with C#-compatible semantics."""
+
+    if name in {"MAXVALUE", "MINVALUE"}:
+        candidates = [value for value in values if value is not None]
+        if not candidates:
+            return None
+        try:
+            return max(candidates) if name == "MAXVALUE" else min(candidates)
+        except TypeError:
+            return None
+    if name in {"ASCII_CHAR", "UNICODE_CHAR"}:
+        if _null_values(values, 1):
+            return None
+        try:
+            return chr(int(_number(values[0])))
+        except (TypeError, ValueError, OverflowError):
+            return None
+    if name in {"ASCII_VAL", "UNICODE_VAL"}:
+        if _null_values(values, 1):
+            return None
+        text = _text(values[0])
+        return ord(text[0]) if text else None
+    if name in {"BIN_AND", "BIN_OR", "BIN_XOR"}:
+        if _null_values(values, 2):
+            return None
+        left = int(_number(values[0]))
+        right = int(_number(values[1]))
+        if name == "BIN_AND":
+            return left & right
+        if name == "BIN_OR":
+            return left | right
+        return left ^ right
+    if name == "BIN_NOT":
+        return None if _null_values(values, 1) else ~int(_number(values[0]))
+    if name in {"BIN_SHL", "BIN_SHR"}:
+        if _null_values(values, 2):
+            return None
+        value = int(_number(values[0]))
+        shift = int(_number(values[1]))
+        return value << shift if name == "BIN_SHL" else value >> shift
+    if name in {"HEX_ENCODE", "HEX_DECODE"}:
+        if _null_values(values, 1):
+            return None
+        if name == "HEX_ENCODE":
+            payload = values[0] if isinstance(values[0], bytes) else _text(values[0]).encode("utf-8")
+            return payload.hex().upper()
+        try:
+            return bytes.fromhex(_text(values[0]))
+        except ValueError:
+            return None
+    if name in {"BASE64_ENCODE", "BASE64_DECODE"}:
+        if _null_values(values, 1):
+            return None
+        if name == "BASE64_ENCODE":
+            payload = values[0] if isinstance(values[0], bytes) else _text(values[0]).encode("utf-8")
+            return base64.b64encode(payload).decode("ascii")
+        try:
+            return base64.b64decode(_text(values[0]), validate=False)
+        except (ValueError, TypeError):
+            return None
+    if name in {"HASH", "CRYPT_HASH"}:
+        if _null_values(values, 1):
+            return None
+        payload = values[0] if isinstance(values[0], bytes) else _text(values[0]).encode("utf-8")
+        algorithm = _text(values[1]).upper() if len(values) > 1 and values[1] is not None else ""
+        if name == "CRYPT_HASH":
+            digest = hashlib.new(algorithm.lower(), payload) if algorithm else None
+            return digest.digest() if digest is not None else None
+        if algorithm and algorithm != "CRC32":
+            return None
+        if algorithm == "CRC32":
+            crc = zlib.crc32(payload) & 0xFFFFFFFF
+            return crc - (1 << 32) if crc >= (1 << 31) else crc
+        return _firebird_hash64(payload)
+    return NOT_HANDLED
+
+
+def _next_uuid_short() -> int:
+    """Return a monotonic UUID_SHORT value compatible with Int64."""
+
+    global _UUID_SHORT_COUNTER
+    base = int(time_module.time() * 1000) * 1000
+    with _UUID_SHORT_LOCK:
+        if _UUID_SHORT_COUNTER < base:
+            _UUID_SHORT_COUNTER = base
+        _UUID_SHORT_COUNTER += 1
+        return _UUID_SHORT_COUNTER
+
+
 def _uuid_network_function(name: str, values: tuple[object, ...]) -> object:
     if name == "UUID":
         return str(uuid.uuid4())
     if name == "UUID_SHORT":
-        return uuid.uuid4().int >> 64
+        if values:
+            raise errors.ProgrammingError("UUID_SHORT() nao aceita argumentos.")
+        return _next_uuid_short()
     if name == "IS_UUID":
         if _null_values(values, 1):
             return None
@@ -4303,12 +4610,14 @@ def _date_part(value: object, unit: object) -> object:
         return moment.microsecond
     if key in {"DAYOFWEEK", "DW"}:
         return (moment.weekday() + 1) % 7 + 1
-    if key in {"DAYOFYEAR", "DY"}:
+    if key in {"DAYOFYEAR", "DY", "Y"}:
         return moment.timetuple().tm_yday
     if key in {"WEEK", "WK", "WW"}:
         return moment.isocalendar().week
-    if key in {"WEEKDAY", "DW"}:
-        return moment.weekday()
+    if key in {"ISO_WEEK", "ISOWK", "ISOWW"}:
+        return moment.isocalendar().week
+    if key in {"WEEKDAY", "W"}:
+        return (moment.weekday() + 1) % 7 + 1
     raise errors.ProgrammingError(f"Unsupported temporal unit '{unit}'")
 
 
@@ -4550,7 +4859,18 @@ def _date_add(values: tuple[object, ...], sign: int) -> datetime | None:
     return moment + timedelta(days=sign * int(_number(interval)))
 
 
-def _date_parts(values: tuple[object, ...], kind: str) -> object:
+def _fraction_microseconds(fraction: int, precision: int | None) -> int:
+    """Convert a SQL Server fractional-seconds value and precision to microseconds."""
+
+    precision = 7 if precision is None else precision
+    if precision <= 0:
+        return 0
+    if precision <= 6:
+        return fraction * 10 ** (6 - precision)
+    return fraction // 10 ** (precision - 6)
+
+
+def _date_parts(values: tuple[object, ...], kind: str, name: str = "") -> object:
     try:
         numbers = [int(_number(value)) for value in values]
     except (TypeError, ValueError):
@@ -4562,10 +4882,22 @@ def _date_parts(values: tuple[object, ...], kind: str) -> object:
     if kind == "TIME":
         if len(numbers) < 3:
             return None
-        return time(numbers[0], numbers[1], numbers[2], numbers[3] * 1000 if len(numbers) > 3 else 0)
+        microsecond = (
+            _fraction_microseconds(numbers[3], numbers[4])
+            if len(numbers) > 3
+            else 0
+        )
+        return time(numbers[0], numbers[1], numbers[2], microsecond)
     if len(numbers) < 3:
         return None
-    microsecond = numbers[6] * 1000 if len(numbers) > 6 else 0
+    if name == "DATETIME2FROMPARTS":
+        microsecond = (
+            _fraction_microseconds(numbers[6], numbers[7])
+            if len(numbers) > 6
+            else 0
+        )
+    else:
+        microsecond = numbers[6] * 1000 if len(numbers) > 6 else 0
     return datetime(
         numbers[0],
         numbers[1],
@@ -4863,6 +5195,16 @@ def _temporal_function(name: str, values: tuple[object, ...]) -> object:
             return None
         if name == "DATE":
             return moment.date()
+        if name == "DATETIME" and len(values) > 1:
+            interval = _text(values[1]).strip()
+            match = re.match(r"^([+-])\s*(\d+)\s+([A-Za-z]+)", interval)
+            if match is not None:
+                sign = -1 if match.group(1) == "-" else 1
+                return _apply_delta(
+                    moment,
+                    match.group(3),
+                    sign * int(match.group(2)),
+                )
         return moment
     if name == "MAKEDATE":
         if _null_values(values, 2):
@@ -4952,11 +5294,19 @@ def _temporal_function(name: str, values: tuple[object, ...]) -> object:
     if name in {"ADDTIME", "SUBTIME"}:
         if _null_values(values, 2):
             return None
-        if isinstance(values[0], timedelta):
-            amount = _as_timedelta(values[1])
-            if amount is None:
-                return None
-            return values[0] + amount if name == "ADDTIME" else values[0] - amount
+        if isinstance(values[0], (timedelta, time)) or (
+            isinstance(values[0], str)
+        ):
+            base_delta = _as_timedelta(values[0])
+            if base_delta is not None:
+                amount = _as_timedelta(values[1])
+                if amount is None:
+                    return None
+                return (
+                    base_delta + amount
+                    if name == "ADDTIME"
+                    else base_delta - amount
+                )
         base = _as_datetime(values[0])
         amount = _as_time(values[1])
         if base is None or amount is None:
@@ -5038,7 +5388,7 @@ def _temporal_function(name: str, values: tuple[object, ...]) -> object:
         return _add_days(values, name.removeprefix("ADD_"))
     if name in {"DATEFROMPARTS", "TIMEFROMPARTS", "DATETIMEFROMPARTS", "SMALLDATETIMEFROMPARTS", "DATETIME2FROMPARTS"}:
         kind = "DATE" if name == "DATEFROMPARTS" else "TIME" if name == "TIMEFROMPARTS" else "DATETIME"
-        return _date_parts(values, kind)
+        return _date_parts(values, kind, name)
     return NOT_HANDLED
 
 
@@ -5064,7 +5414,7 @@ _register(
     if name not in {"PRINTF", "SQLITE3_MPRINTF"}
     else _printf(values),
 )
-_register("LOG2", MYSQL_PROVIDERS, lambda name, values: _numeric_function(name, values))
+_register("LOG2", MYSQL_PROVIDERS | SQLITE_PROVIDERS | AUTO_PROVIDERS, lambda name, values: _numeric_function(name, values))
 _register(
     "CHR DATALENGTH ISNUMERIC ISDATE LCM DIV ELT MAKE_SET EXPORT_SET HEXTORAW RAWTOHEX "
     "FORMATMESSAGE CONV MAKE_DATE MAKE_TIME MAKE_TIMESTAMP EOMONTH JULIANDAY",
@@ -5183,7 +5533,7 @@ _register(
 )
 _register(
     "REGEXP_LIKE REGEXP_REPLACE REGEXP_SUBSTR REGEXP_INSTR REGEXP_COUNT",
-    MYSQL_PROVIDERS | ORACLE_PROVIDERS | DB2_PROVIDERS,
+    MYSQL_PROVIDERS | ORACLE_PROVIDERS | DB2_PROVIDERS | POSTGRES_PROVIDERS,
     lambda name, values: _regex_and_misc_function(name, values),
 )
 _register(
@@ -5238,6 +5588,19 @@ _register(
     lambda name, values: _json_function(name, values),
 )
 _register(
+    "BIGINT DECIMAL DOUBLE FLOAT INT INTEGER REAL SMALLINT VARCHAR BPCHAR "
+    "DBCLOB GRAPHIC VARGRAPHIC DOUBLE_PRECISION FLOAT4 FLOAT8",
+    DB2_PROVIDERS,
+    lambda name, values: _db2_conversion_function(name, values),
+)
+_register(
+    "VALUE",
+    DB2_PROVIDERS,
+    lambda name, values: next(
+        (value for value in values if value is not None), None
+    ),
+)
+_register(
     "REGEXP_SPLIT_TO_ARRAY STRING_TO_ARRAY",
     POSTGRES_PROVIDERS,
     lambda name, values: _regex_and_misc_function(name, values),
@@ -5266,6 +5629,23 @@ _register(
     lambda name, values: _uuid_network_function(name, values),
 )
 _register(
+    "MAXVALUE MINVALUE ASCII_CHAR ASCII_VAL UNICODE_CHAR UNICODE_VAL "
+    "BIN_AND BIN_OR BIN_XOR BIN_NOT BIN_SHL BIN_SHR "
+    "HEX_ENCODE HEX_DECODE BASE64_ENCODE BASE64_DECODE HASH CRYPT_HASH",
+    FIREBIRD_PROVIDERS | AUTO_PROVIDERS,
+    lambda name, values: _firebird_scalar_function(name, values),
+)
+_register(
+    "DECODE",
+    FIREBIRD_PROVIDERS | POSTGRES_PROVIDERS | ORACLE_PROVIDERS | DB2_PROVIDERS,
+    lambda name, values: _crypto_function(name, values),
+)
+_register(
+    "HEX UNHEX",
+    FIREBIRD_PROVIDERS,
+    lambda name, values: _binary_function(name, values),
+)
+_register(
     "ARRAY ARRAY_LENGTH ARRAY_UPPER ARRAY_LOWER ARRAY_DIMS ARRAY_NDIMS ARRAY_POSITION "
     "ARRAY_POSITIONS ARRAY_TO_STRING ARRAY_TO_JSON ARRAY_APPEND ARRAY_PREPEND ARRAY_CAT "
     "ARRAY_REMOVE ARRAY_REPLACE",
@@ -5274,7 +5654,7 @@ _register(
 )
 _register(
     "CARDINALITY",
-    POSTGRES_PROVIDERS | DB2_PROVIDERS,
+    POSTGRES_PROVIDERS | DB2_PROVIDERS | ORACLE_PROVIDERS,
     lambda name, values: _array_function(name, values),
 )
 _register(
@@ -5301,7 +5681,7 @@ _register(
     DB2_PROVIDERS,
     lambda name, values: _temporal_function(name, values),
 )
-_register("LAST_DAY", MYSQL_PROVIDERS | ORACLE_PROVIDERS, lambda name, values: _temporal_function(name, values))
+_register("LAST_DAY", MYSQL_PROVIDERS | ORACLE_PROVIDERS | DB2_PROVIDERS, lambda name, values: _temporal_function(name, values))
 _register("NEXT_DAY MONTHS_BETWEEN ADD_MONTHS", ORACLE_PROVIDERS | DB2_PROVIDERS, lambda name, values: _temporal_function(name, values))
 _register("MIDNIGHT_SECONDS", MYSQL_PROVIDERS | DB2_PROVIDERS, lambda name, values: _temporal_function(name, values))
 _register("DATEDIFF DATEDIFF_BIG", MYSQL_PROVIDERS | SQLSERVER_PROVIDERS, lambda name, values: _temporal_function(name, values))
@@ -5338,7 +5718,7 @@ _register(
     ORACLE_PROVIDERS,
     lambda name, values: None,
 )
-_register("ADDDATE DATE_ADD SUBDATE DATE_SUB", MYSQL_PROVIDERS, lambda name, values: _temporal_function(name, values))
+_register("ADDDATE DATE_ADD SUBDATE DATE_SUB", MYSQL_PROVIDERS | AUTO_PROVIDERS, lambda name, values: _temporal_function(name, values))
 _register(
     "DATEFROMPARTS TIMEFROMPARTS DATETIMEFROMPARTS SMALLDATETIMEFROMPARTS DATETIME2FROMPARTS",
     SQLSERVER_PROVIDERS,
@@ -5364,7 +5744,10 @@ def _raw_date_add(arguments, evaluate_arg, provider, subtract: bool = False):
     amount = _number(evaluate_arg(1))
     if subtract:
         amount = -float(amount)
-    return _apply_delta(moment, _unit_text(arguments, 0, evaluate_arg), amount)
+    unit = _unit_text(arguments, 0, evaluate_arg)
+    if provider in DB2_PROVIDERS and unit.isdigit():
+        unit = _DB2_TIMESTAMPDIFF_CODES.get(int(unit), unit)
+    return _apply_delta(moment, unit, amount)
 
 
 def _raw_date_diff(arguments, evaluate_arg, provider):
@@ -5372,7 +5755,23 @@ def _raw_date_diff(arguments, evaluate_arg, provider):
     end = _as_datetime(evaluate_arg(2))
     if start is None or end is None:
         return None
-    return _difference(start, end, _unit_text(arguments, 0, evaluate_arg))
+    unit = _unit_text(arguments, 0, evaluate_arg)
+    if provider in DB2_PROVIDERS and unit.isdigit():
+        unit = _DB2_TIMESTAMPDIFF_CODES.get(int(unit), unit)
+    return _difference(start, end, unit)
+
+
+_DB2_TIMESTAMPDIFF_CODES = {
+    1: "YEAR",
+    2: "QUARTER",
+    4: "MONTH",
+    8: "WEEK",
+    16: "DAY",
+    32: "HOUR",
+    64: "MINUTE",
+    128: "SECOND",
+    256: "MICROSECOND",
+}
 
 
 def _raw_date_part(arguments, evaluate_arg, provider):
@@ -5393,9 +5792,10 @@ def _raw_date_name(arguments, evaluate_arg, provider):
         return moment.strftime("%B")
     if key in {"DAY", "DD", "D"}:
         return str(moment.day)
-    if key in {"WEEKDAY", "DW"}:
+    if key in {"WEEKDAY", "DW", "W"}:
         return moment.strftime("%A")
-    return _date_part(moment, key)
+    value = _date_part(moment, key)
+    return None if value is None else str(value)
 
 
 def _raw_get_format(arguments, evaluate_arg, provider):
@@ -5463,17 +5863,17 @@ def _raw_date_trunc(arguments, evaluate_arg, provider):
 
 _register_raw(
     "DATEADD",
-    MYSQL_PROVIDERS | SQLSERVER_PROVIDERS | FIREBIRD_PROVIDERS,
+    MYSQL_PROVIDERS | SQLSERVER_PROVIDERS | FIREBIRD_PROVIDERS | AUTO_PROVIDERS,
     lambda arguments, evaluate_arg, provider: _raw_date_add(arguments, evaluate_arg, provider),
 )
 _register_raw(
     "TIMESTAMPADD",
-    MYSQL_PROVIDERS | DB2_PROVIDERS,
+    MYSQL_PROVIDERS | DB2_PROVIDERS | AUTO_PROVIDERS,
     lambda arguments, evaluate_arg, provider: _raw_date_add(arguments, evaluate_arg, provider),
 )
 _register_raw(
     "DATEDIFF DATEDIFF_BIG",
-    MYSQL_PROVIDERS | SQLSERVER_PROVIDERS,
+    MYSQL_PROVIDERS | SQLSERVER_PROVIDERS | AUTO_PROVIDERS,
     lambda arguments, evaluate_arg, provider: _raw_date_diff(arguments, evaluate_arg, provider),
 )
 _register_raw(
@@ -5554,6 +5954,12 @@ def evaluate(
         return _printf(values)
     if key == "LOG" and provider in SQLSERVER_PROVIDERS and len(values) >= 2:
         return _numeric_function("LOG", (values[1], values[0]))
+    if key == "LOG" and provider in POSTGRES_PROVIDERS and len(values) == 1:
+        return _numeric_function("LOG10", values)
+    if key == "CHAR" and provider in DB2_PROVIDERS and len(values) == 1:
+        return None if values[0] is None else _text(values[0])
+    if key == "DECODE" and provider in ORACLE_PROVIDERS | DB2_PROVIDERS:
+        return _conditional_decode(values)
     if key == "COLLATION":
         if not values or values[0] is None:
             return None

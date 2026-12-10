@@ -6,7 +6,7 @@ Integracoes .NET (Dapper/EF Core/LinqToDb/NHibernate) sao N/A no runtime Python;
 
 - C# test projects scanned: 30
 - C# [Fact]/[Theory] scenarios: 4521
-- Python test files scanned: 28
+- Python test files scanned: 65
 
 ## C# scenarios by category
 
@@ -67,17 +67,54 @@ Integracoes .NET (Dapper/EF Core/LinqToDb/NHibernate) sao N/A no runtime Python;
 | test_batches.py | 14 | transactions=6, procedures=8 |
 | test_catalog_generator.py | 20 | schema=18, procedures=2 |
 | test_database.py | 17 | transactions=7, schema=5, procedures=5 |
+| test_engine_auto_dialect.py | 6 | parser=2, functions=3, procedures=1 |
+| test_engine_auto_firebird_functions.py | 5 | functions=3, procedures=2 |
+| test_engine_auto_rownum.py | 0 |  |
 | test_engine_core_features.py | 3 | functions=2, schema=1 |
-| test_engine_ddl_scenarios.py | 8 | functions=3, schema=2, procedures=3 |
+| test_engine_db2_scalar_functions.py | 9 | parser=1, functions=5, procedures=3 |
+| test_engine_ddl_scenarios.py | 9 | functions=3, schema=3, procedures=3 |
 | test_engine_dml_scenarios.py | 2 | schema=2 |
 | test_engine_fidelity.py | 143 | parser=2, functions=29, transactions=17, schema=31, procedures=56, interception=3, temporary=5 |
+| test_engine_firebird_execute_block_loops.py | 5 | functions=4, transactions=1 |
+| test_engine_firebird_function_ddl.py | 35 | functions=18, procedures=17 |
+| test_engine_firebird_parser_edges.py | 8 | parser=2, functions=2, procedures=4 |
+| test_engine_firebird_procedure_ddl.py | 90 | transactions=8, procedures=82 |
+| test_engine_firebird_temporal_keywords.py | 0 |  |
 | test_engine_integrations.py | 36 | functions=1, transactions=19, schema=15, interception=1 |
+| test_engine_like_escape.py | 0 |  |
+| test_engine_mariadb_insert_extras.py | 0 |  |
+| test_engine_mariadb_insert_modifiers.py | 0 |  |
+| test_engine_mariadb_insert_select_returning.py | 0 |  |
+| test_engine_mariadb_json_table_nested.py | 0 |  |
+| test_engine_mariadb_json_table_strict.py | 0 |  |
+| test_engine_mariadb_misc.py | 0 |  |
+| test_engine_mysql_binary_expression.py | 6 | functions=1, schema=4, procedures=1 |
+| test_engine_mysql_datetimeoffset.py | 0 |  |
+| test_engine_mysql_functional_indexes.py | 19 | functions=10, procedures=9 |
+| test_engine_mysql_json_aggregates.py | 4 | functions=4 |
+| test_engine_mysql_partition_pruning.py | 0 |  |
+| test_engine_mysql_update_from_join.py | 0 |  |
 | test_engine_native.py | 38 | parser=1, functions=6, transactions=11, schema=3, procedures=16, temporary=1 |
-| test_engine_parser_features.py | 85 | parser=4, procedures=79, temporary=2 |
-| test_engine_plans.py | 13 | schema=6, plans=7 |
+| test_engine_oracle_decode.py | 0 |  |
+| test_engine_oracle_temporal_and_convert.py | 0 |  |
+| test_engine_parser_features.py | 95 | parser=4, procedures=89, temporary=2 |
+| test_engine_plans.py | 15 | schema=6, plans=9 |
+| test_engine_postgresql_function_families.py | 18 | functions=8, transactions=1, schema=2, procedures=7 |
+| test_engine_postgresql_regex_log.py | 0 |  |
+| test_engine_procedure_signatures.py | 80 | functions=1, procedures=79 |
 | test_engine_provider_matrix.py | 7 | functions=6, procedures=1 |
-| test_engine_provider_scenarios.py | 2 | parser=1, schema=1 |
+| test_engine_provider_scenarios.py | 107 | parser=2, functions=36, transactions=20, schema=23, procedures=26 |
 | test_engine_schema.py | 29 | schema=29 |
+| test_engine_sequence_ownership.py | 0 |  |
+| test_engine_sqlazure_metadata_scenarios.py | 9 | transactions=6, schema=3 |
+| test_engine_sqlazure_versioned_functions.py | 13 | functions=7, schema=1, procedures=5 |
+| test_engine_sqlserver_ddl_validations.py | 0 |  |
+| test_engine_sqlserver_function_ddl.py | 16 | functions=8, procedures=8 |
+| test_engine_sqlserver_option_hints.py | 1 | parser=1 |
+| test_engine_sqlserver_parser_rules.py | 6 | parser=2, functions=2, procedures=2 |
+| test_engine_sqlserver_rowcount_batches.py | 21 | transactions=18, procedures=3 |
+| test_engine_sqlserver_table_hints.py | 1 | parser=1 |
+| test_engine_sqlserver_temp_tables.py | 5 | temporary=5 |
 | test_engine_stub_contracts.py | 16 | functions=8, procedures=8 |
 | test_engine_transactions_native.py | 56 | transactions=53, temporary=3 |
 | test_engine_universal_equivalence.py | 48 | functions=21, transactions=1, schema=10, procedures=16 |

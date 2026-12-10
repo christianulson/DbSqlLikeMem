@@ -257,6 +257,8 @@ def _trace_tests() -> dict[str, set[str]]:
             record(self.dialect.name, expr.name)
         elif isinstance(expr, ast_module.NextValue):
             record(self.dialect.name, f"{expr.operation}_VALUE_FOR")
+        elif isinstance(expr, ast_module.MatchAgainst):
+            record(self.dialect.name, "MATCH")
         elif isinstance(expr, ast_module.Cast):
             record(self.dialect.name, expr.source)
         elif isinstance(expr, ast_module.DefaultValue):

@@ -259,6 +259,7 @@ def tokenize(
     backtick_identifiers: bool = True,
     bracket_identifiers: bool = True,
     hash_comments: bool = False,
+    hash_identifiers: bool = False,
 ) -> list[Token]:
     """Split SQL text into tokens.
 
@@ -344,6 +345,18 @@ def tokenize(
             start = index
             value, index = _read_quoted(sql, index, "`", False)
             tokens.append(Token(TokenKind.IDENTIFIER, value, sql[start:index], start, True))
+            continue
+
+        if hash_identifiers and char == "#":
+            start = index
+            while index < length and sql[index] == "#":
+                index += 1
+            while index < length and (sql[index].isalnum() or sql[index] in "_$"):
+                index += 1
+            text = sql[start:index]
+            tokens.append(
+                Token(TokenKind.IDENTIFIER, text, text, start)
+            )
             continue
 
         if bracket_identifiers and char == "[":
@@ -515,6 +528,8 @@ def _read_quoted(sql: str, index: int, quote: str, backslash_escapes: bool) -> t
                 "Z": "\x1a",
             }
             value.append(escapes.get(escaped, escaped))
+            if escaped in {"%", "_"}:
+                value.insert(len(value) - 1, "\\")
             index += 2
             continue
         value.append(char)

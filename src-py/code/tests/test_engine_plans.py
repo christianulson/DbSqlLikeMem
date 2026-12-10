@@ -234,6 +234,39 @@ class ExecutionPlanTests(unittest.TestCase):
                 self.assertIn(risk_line, localized_text)
         self.assertEqual(plan.format_text("xx"), text)
 
+    def test_plan_delta_severity_and_warning_counts(self) -> None:
+        previous = ExecutionPlan(
+            "SELECT * FROM plan_t",
+            "SELECT * FROM plan_t",
+            (),
+            1.0,
+            1,
+            warnings=("TABLE_SCAN",),
+        )
+        current = ExecutionPlan(
+            "SELECT * FROM plan_t",
+            "SELECT * FROM plan_t",
+            (),
+            12.0,
+            1,
+            warnings=("SORT_WITHOUT_LIMIT",),
+            recommendations=("Add LIMIT",),
+        )
+        text = current.format_text(previous=previous, context="dev")
+        self.assertIn("- PlanDelta: riskDelta:+0;elapsedMsDelta:+11", text)
+        self.assertIn(
+            "- PlanSeverityHint: context:dev;level:Info", text
+        )
+        self.assertIn(
+            "- PlanWarningCounts: high:0;warning:1;info:0", text
+        )
+        prod = current.format_text(context="prod")
+        self.assertIn(
+            "- PlanSeverityHint: context:prod;level:Warning", prod
+        )
+        pt = current.format_text("pt", previous=previous)
+        self.assertIn("- DeltaPlano: riskDelta:+0;elapsedMsDelta:+11", pt)
+
 
 if __name__ == "__main__":
     unittest.main()

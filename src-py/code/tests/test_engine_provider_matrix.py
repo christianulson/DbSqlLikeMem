@@ -47,7 +47,6 @@ SCALAR_CASES = {
     "NVL(NULL, 6)": 6,
     "NVL2(NULL, 1, 2)": 2,
     "NVL2(0, 1, 2)": 1,
-    "IIF(1 = 1, 'a', 'b')": "a",
     "IF(1 = 1, 'a', 'b')": "a",
     "CONCAT('a', 'b')": "ab",
     "SUBSTR('abcdef', 2, 3)": "bcd",

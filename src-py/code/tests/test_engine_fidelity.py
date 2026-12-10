@@ -28,6 +28,7 @@ from dbsqllikemem.engine import (
     ProgrammingError,
     TableNotFoundError,
     UnknownColumnError,
+    UnsupportedFeatureError,
 )
 from dbsqllikemem.engine.routines import ProcedureDef, ProcedureParameter
 
@@ -691,7 +692,7 @@ class ScalarFunctionConformanceTests(unittest.TestCase):
         with NativeDatabase("postgresql") as database, database.session() as connection:
             self.assertEqual(
                 connection.execute("SELECT REGEXP_MATCH('abc', 'b')").fetchone(),
-                (1,),
+                (["b"],),
             )
             self.assertEqual(
                 connection.execute("SELECT MAKE_DATE(2024, 1, 2)").fetchone(),
@@ -974,7 +975,7 @@ class ScalarFunctionConformanceTests(unittest.TestCase):
             )
 
     def test_uuid_network_and_firebird_uuid_catalog(self) -> None:
-        with NativeDatabase("mysql") as database, database.session() as connection:
+        with NativeDatabase("mysql", version="8.0") as database, database.session() as connection:
             cases = {
                 "IS_IPV4('192.168.0.1')": 1,
                 "IS_IPV4('::1')": 0,
@@ -1015,6 +1016,7 @@ class ScalarFunctionConformanceTests(unittest.TestCase):
                 "ACOSH(0.5)": None,
                 "ASINH(0)": 0.0,
                 "COSH(0)": 1.0,
+                "LOG2(8)": 3.0,
                 "SINH(0)": 0.0,
                 "TAN(0)": 0.0,
                 "TANH(0)": 0.0,
@@ -1124,18 +1126,17 @@ class ScalarFunctionConformanceTests(unittest.TestCase):
             )
             self.assertEqual(
                 connection.execute(
-                    "SELECT DATETIME2FROMPARTS(2024, 1, 2, 3, 4, 5, 6), "
+                    "SELECT DATETIME2FROMPARTS(2024, 1, 2, 3, 4, 5, 6000000, 7), "
                     "SMALLDATETIMEFROMPARTS(2024, 1, 2, 3, 4), "
                     "TRY_CONVERT(INT, '5'), TRY_CONVERT(INT, 'x'), "
                     "TRY_CAST('5' AS INT), CONVERT(INT, '5', 1), "
                     "OBJECTPROPERTYEX(OBJECT_ID('meta_alias'), 'IsTable')"
                 ).fetchone(),
                 (
-                    datetime(2024, 1, 2, 3, 4, 5, 6000),
+                    datetime(2024, 1, 2, 3, 4, 5, 600000),
                     datetime(2024, 1, 2, 3, 4),
                     5,
-                    None,
-                    5,
+                    None,                    5,
                     5,
                     1,
                 ),
@@ -1151,7 +1152,7 @@ class ScalarFunctionConformanceTests(unittest.TestCase):
             self.assertEqual(
                 len(connection.execute("SELECT GEN_UUID()").fetchone()[0]), 16
             )
-        with NativeDatabase("mysql") as database, database.session() as connection:
+        with NativeDatabase("mysql", version="8.0") as database, database.session() as connection:
             row = connection.execute(
                 "SELECT CURDATE(), CURTIME(), UTC_DATE(), UTC_TIME(), "
                 "SYSDATETIME(), SYSTEMDATE(), SYSTIMESTAMP(), "
@@ -1231,9 +1232,9 @@ class ScalarFunctionConformanceTests(unittest.TestCase):
                 ).fetchone(),
                 (1, 1, 1, "dbo"),
             )
-            self.assertEqual(
-                connection.execute("SELECT FOUND_ROWS()").fetchone(), (1,)
-            )
+            with self.assertRaises(UnsupportedFeatureError) as failure:
+                connection.execute("SELECT FOUND_ROWS()")
+            self.assertIn("FOUND_ROWS", str(failure.exception))
 
     def test_system_and_crypto_function_catalog(self) -> None:
         from dbsqllikemem.engine import _des
@@ -2136,7 +2137,6 @@ class ScalarFunctionConformanceTests(unittest.TestCase):
                 "JSON_DEPTH('{\"a\":[1,2]}')": 3,
                 "JSON_INSERT('{\"a\":1}', '$.b', 2)": '{"a":1,"b":2}',
                 "JSON_REPLACE('{\"a\":1}', '$.a', 2)": '{"a":2}',
-                "JSON_APPEND('{\"a\":[1]}', '$.a', 2)": '{"a":[1,2]}',
                 "JSON_ARRAY_APPEND('{\"a\":[1]}', '$.a', 2)": '{"a":[1,2]}',
                 "JSON_ARRAY_APPEND('{\"a\":1}', '$.a', 2)": '{"a":[1,2]}',
                 "JSON_ARRAY_INSERT('{\"a\":[1,2]}', '$.a[1]', 9)": '{"a":[1,9,2]}',
@@ -2167,6 +2167,13 @@ class ScalarFunctionConformanceTests(unittest.TestCase):
             self.assertEqual(swapped[:4], bytes.fromhex("1026baba"))
             with self.assertRaises(ProgrammingError):
                 connection.execute("SELECT EXTRACTVALUE('<a/>')").fetchone()
+        with NativeDatabase("mysql", version="5.7") as database, database.session() as connection:
+            self.assertEqual(
+                connection.execute(
+                    "SELECT JSON_APPEND('{\"a\":[1]}', '$.a', 2)"
+                ).fetchone(),
+                ('{"a":[1,2]}',),
+            )
         with NativeDatabase("mariadb") as database, database.session() as connection:
             self.assertEqual(
                 connection.execute(
@@ -2678,8 +2685,8 @@ class ScalarFunctionConformanceTests(unittest.TestCase):
                         29,
                         10,
                         11,
-                        13,
-                        234567,
+                        12,
+                        123456,
                         tzinfo=timezone(timedelta(hours=1)),
                     ),
                 ),

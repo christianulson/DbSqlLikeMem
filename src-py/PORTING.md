@@ -63,14 +63,16 @@ conformidade cobrir o mesmo conjunto de cenarios.
 ### Fase 2 - Consultas
 
 - [x] `JOIN` (`INNER`, `LEFT`, `RIGHT`, `FULL`, `CROSS`, `USING`).
-- [x] Subqueries, `EXISTS`, `IN (SELECT ...)`.
+- [x] Subqueries, `EXISTS`/`NOT EXISTS`, anti-join e `IN`/`ANY`/`SOME`/`ALL (SELECT ...)` com semantica tri-valorada.
+- [x] `GROUP BY` por ordinal em SQLite/MySQL/MariaDB/PostgreSQL.
 - [x] CTEs e `WITH RECURSIVE` (recursiva, aninhada, reutilizada e CTE com `UNION`).
 - [x] `UNION` / `INTERSECT` / `EXCEPT` com `ALL` (multiset), deduplicacao do acumulado em `UNION`, precedencia de `INTERSECT` e `ORDER BY`/`LIMIT` finais.
-- [x] Window functions e frames basicos.
-- [x] JSON (`->`, `->>`, `JSON_VALUE`, `OPENJSON`, `JSON_TABLE`, `FOR JSON`).
-- [x] `APPLY`, `PIVOT` com multiagregado/aliases, `UNPIVOT` com `INCLUDE NULLS`, `STRING_SPLIT`.
+- [x] Window functions, frames `ROWS`/`RANGE` e frame default por peers.
+- [x] JSON (`->`, `->>`, `JSON_VALUE`, `OPENJSON`, `JSON_TABLE`, `FOR JSON PATH`/`AUTO` com aliases aninhados, `ROOT`, `INCLUDE_NULL_VALUES` e fragmentos JSON).
+- [x] `APPLY`, `PIVOT` com multiagregado/aliases, agregados `STDEV`/`STDEVP`/`VAR`/`VARP`, metadados por tipo, `UNPIVOT` com `INCLUDE NULLS`, `STRING_SPLIT` com `enable_ordinal`/coluna `ordinal` e NULL em `OUTER APPLY`.
 - [x] Funcoes de tabela principais por provider.
-- [ ] `OPENJSON` com `WITH` completo e `JSON_TABLE` com `NESTED PATH`.
+- [x] `OPENJSON` com `WITH` tipado, `AS JSON`, `lax`/`strict`, paths com chave entre aspas e indice, `JSON_TABLE` strict na raiz (erro quando ausente) e nested strict com complemento nulo.
+- [x] `JSON_TABLE` com `NESTED PATH`, `FOR ORDINALITY`, `EXISTS PATH` e `DEFAULT`/`ERROR`/`NULL ... ON EMPTY/ON ERROR`.
 
 ### Fase 3 - Dialetos e versoes
 
@@ -84,8 +86,8 @@ conformidade cobrir o mesmo conjunto de cenarios.
 
 - [ ] Isolamento por provider.
 - [x] Savepoints com `release` suportado/nao suportado.
-- [x] Tabelas temporarias de conexao e globais (conexao).
-- [x] Triggers `AFTER`/`BEFORE`/`INSTEAD OF` `INSERT/UPDATE/DELETE` com `WHEN`, multi-row, ordem de criacao, `IF NOT EXISTS` e `DROP TRIGGER IF EXISTS`.
+- [x] Tabelas temporarias de conexao e globais (`#tmp`, `##tmp`, `AS SELECT`, `INTO #tmp`).
+- [x] Triggers `AFTER`/`BEFORE`/`INSTEAD OF` `INSERT/UPDATE/DELETE` com `WHEN`, multi-row, ordem de criacao, `IF NOT EXISTS`, `DROP TRIGGER IF EXISTS` e variaveis de contexto Firebird `INSERTING`/`UPDATING`/`DELETING`.
 - [x] Particionamento de tabelas RANGE/LIST/HASH com roteamento e `PARTITION (...)`.
 - [x] Sequencias com semantica transacional por provider (contador compartilhado).
 
@@ -111,8 +113,10 @@ conformidade cobrir o mesmo conjunto de cenarios.
   executor e conexao DB-API nativa.
 - Subconjunto executavel: `SELECT` (joins, filtros, `ORDER BY`, `LIMIT/OFFSET`,
   agregados, `GROUP BY`, `HAVING`, `DISTINCT`, `UNION`/`INTERSECT`/`EXCEPT`,
-  CTEs recursivas e subqueries), `INSERT`/`UPDATE`/`DELETE` com `RETURNING`,
-  `INSERT ... SELECT`, `INSERT DEFAULT VALUES`, `ON CONFLICT`, `MERGE` com
+  CTEs recursivas e subqueries), `INSERT`/`UPDATE`/`DELETE` com `RETURNING`
+  na ordem real das linhas afetadas (insert/update/replace),
+  `INSERT ... SELECT`, `INSERT DEFAULT VALUES`, `INSERT/REPLACE
+LOW_PRIORITY`/`DELAYED`/`HIGH_PRIORITY`, `VALUE` singular, `ON CONFLICT`, `MERGE` com
   clausulas ordenadas e condicionais (`WHEN MATCHED`/`NOT MATCHED BY TARGET`/
   `BY SOURCE`, `UPDATE`/`DELETE`/`INSERT`/`DO NOTHING`) e fonte por subquery,
   `CREATE TABLE [AS SELECT]`, `CREATE TEMPORARY TABLE`, `CREATE SCHEMA`,
@@ -126,12 +130,26 @@ conformidade cobrir o mesmo conjunto de cenarios.
   (`int`, `float`, `Decimal`, `bool`, `UUID`, `datetime`, `bytes`, `str`),
   `INPUT_OUTPUT` preservando o valor inicial, callbacks Python
   (tupla, `ProcedureResult`), validacao de parametro ausente/nulo,
-  `CREATE OR REPLACE`/`CREATE OR ALTER`/`ALTER`/`RECREATE`/`DROP PROCEDURE` e funcoes com
-  defaults/aridade,
-  `CREATE FUNCTION`/`DROP FUNCTION` escalares, funcoes por schema, `ALTER FUNCTION`,
+  `CREATE OR REPLACE`/`CREATE OR ALTER`/`ALTER`/`RECREATE`/`DROP PROCEDURE`,
+  defaults de DDL com `=`/`DEFAULT` (`IN tenantId INT = 1`), rollback
+  transacional de procedures/funcoes/triggers e funcoes com defaults/aridade,
+  `CREATE FUNCTION`/`DROP FUNCTION` escalares (SQL Server com `@param`, PostgreSQL
+  `AS 'SELECT ...' LANGUAGE SQL`, `CREATE OR REPLACE`), funcoes por schema, `ALTER FUNCTION`,
+  Firebird com gate em 3.0, `DEFAULT`/`=` e rejeicao de `CREATE OR REPLACE FUNCTION`
+  (aceitando `CREATE OR ALTER FUNCTION`); SQL Server/SQL Azure tambem rejeitam
+  `CREATE OR REPLACE FUNCTION` e aceitam `CREATE OR ALTER`,
   triggers `AFTER`/`BEFORE`/`INSTEAD OF` com `ALTER`/`CREATE OR ALTER`/
-  `RECREATE`/`DROP`, e `EXECUTE BLOCK` com variaveis, `IF`, `WHILE`, `FOR SELECT`,
-  `SELECT INTO`, `EXECUTE STATEMENT INTO`, `LEAVE`, `EXCEPTION` nomeada,
+  `RECREATE`/`DROP`, e `EXECUTE BLOCK` com variaveis, `IF`/`ELSE`, `WHILE`,
+  loops `FOR SELECT`/`FOR EXECUTE STATEMENT`, `CREATE OR ALTER PROCEDURE` no
+  corpo, `SUSPEND` ignorado, parametros default/`RETURNS`, `FOR SELECT`,
+  `SELECT INTO`, `EXECUTE STATEMENT` dinamico/parametrizado com `INTO`,
+  identidade externa `AS USER`/`ROLE`/`PASSWORD` e `WITH CALLER PRIVILEGES`,
+  `WITH AUTONOMOUS/COMMON TRANSACTION`, `ON EXTERNAL DATA SOURCE`,
+  `FOR SELECT`/`FOR EXECUTE STATEMENT ... AS CURSOR`, `BREAK`/`EXIT`,
+  blocos aninhados, `LEAVE`, `EXCEPTION` nomeada, handlers `WHEN SQLCODE`/
+  `GDSCODE`/`SQLSTATE`/`EXCEPTION` com seletores e listas, incluindo os
+  aliases `no_dup`, `duplicate_key`, `unique_key_violation`, `primary_key*`,
+  `foreign_key*`, `not_null*`, `not_valid` e `referenced_row`/`row_is_referenced`,
   `WHEN ... DO`, `WHEN SQLCODE`, `WHEN SQLSTATE`, `WHEN GDSCODE`, mensagens
   personalizadas e `SQLERRM`.
 - Consultas analiticas: `ROW_NUMBER`, `RANK`, `DENSE_RANK`, `NTILE`,
@@ -139,7 +157,8 @@ conformidade cobrir o mesmo conjunto de cenarios.
   `NTH_VALUE` e agregados com `OVER`. Bordas: `CUME_DIST` considera peer groups
   anteriores e posteriores, offsets/buckets/nth negativos ou zero sao rejeitados
   como no C#, `LAG`/`LEAD` aceitam offset 0 e default, e frames
-  `ROWS`/`RANGE`/`UNBOUNDED`/`CURRENT ROW` sao suportados.
+  `ROWS`/`RANGE`/`UNBOUNDED`/`CURRENT ROW` sao suportados, incluindo `ROWS a TO
+b` e a regra de parametros default apenas no fim da lista.
 - JSON: operadores `->`/`->>`, funcoes escalares, `JSON_TABLE`, `OPENJSON`,
   `STRING_SPLIT` e `FOR JSON`.
 - Tabelas: `PIVOT`, `UNPIVOT`, `APPLY`, derivadas (`FROM (SELECT ...) x`) e
@@ -151,7 +170,9 @@ conformidade cobrir o mesmo conjunto de cenarios.
 - Funcoes temporais comuns: `YEAR`, `MONTH`, `DAY`, `HOUR`, `MINUTE`, `SECOND`,
   `EXTRACT(unit FROM expr)`, literais `DATE`/`TIME`/`TIMESTAMP` e
   `INTERVAL amount unit` em `DATE_ADD`/`DATE_SUB`/`ADDDATE`/`SUBDATE`,
-  aceitando `date`/`datetime` e texto ISO.
+  aceitando `date`/`datetime` e texto ISO. MySQL/MariaDB descartam o offset
+  ao inserir `DateTimeOffset` em `DATETIME`; SQL Server preserva em
+  `DATETIMEOFFSET`.
 - Catalogo de funcoes em `engine/provider_functions.py`: texto compartilhado
   (`ASCII`, `CHAR`, `LEFT`, `RIGHT`, `INSTR`, `LOCATE`, `POSITION`, `LPAD`,
   `RPAD`, `REVERSE`, `REPEAT`, `REPLICATE`, `SPACE`, `TRANSLATE`,
@@ -159,7 +180,9 @@ conformidade cobrir o mesmo conjunto de cenarios.
   `PATINDEX`, `QUOTENAME`, `SUBSTRING_INDEX`, `INITCAP`, `CONCAT_WS`, `MD5`,
   `SHA*`, `SOUNDEX`, `DIFFERENCE`, `MID`) e temporais por provider
   (`DATE_ADD`/`DATE_SUB`, `DATEADD`, `TIMESTAMPADD`, `DATEDIFF`,
-  `TIMESTAMPDIFF`, `DATEPART`, `DATENAME`, `DATE_TRUNC`, `DATE_FORMAT`,
+  `TIMESTAMPDIFF`, `DATEPART`, `DATENAME` com aliases SQL Server
+  `y`/`dy`/`dayofyear`, `w`/`dw`/`weekday`, `iso_week`/`isowk`/`isoww`,
+  `DATE_TRUNC`, `DATE_FORMAT`,
   `STR_TO_DATE`, `TO_CHAR`, `TO_DATE`, `TO_TIMESTAMP`, `LAST_DAY`, `NEXT_DAY`,
   `ADD_MONTHS`, `MONTHS_BETWEEN`, `ADD_DAYS`, `TO_DAYS`, `TO_SECONDS`,
   `UNIX_TIMESTAMP`, `SEC_TO_TIME`, `TIME_TO_SEC`, `PERIOD_ADD`, `PERIOD_DIFF`
@@ -167,10 +190,20 @@ conformidade cobrir o mesmo conjunto de cenarios.
   `WEEK_ISO`, `QUARTER`; bordas conferidas: `MAKETIME`/`SEC_TO_TIME` retornam
   `TimeSpan` (`timedelta`), `PERIOD_*` validam mes, `NEXT_DAY` normaliza a data e
   aceita abreviacoes, `MIDNIGHT_SECONDS` cobre DB2 e MySQL, `WEEKOFYEAR`/`YEARWEEK`
-  usam semana ISO), JSON/MySQL (`JSON_PRETTY`, `JSON_QUOTE`,
+  usam semana ISO; DB2 aceita `CURRENT DATE/TIME/TIMESTAMP` com espaco, `VALUE`,
+  conversoes nomeadas (`BIGINT`, `DECIMAL`, `DOUBLE_PRECISION`, `FLOAT4/8`,
+  `VARCHAR`, `BPCHAR`, `GRAPHIC`...), `CHAR(numero)` textual, `LAST_DAY`,
+  `DECODE` condicional e LOBs vazios, `CURDATE` sem parenteses,
+  `TIMESTAMPDIFF` com codigo de intervalo (16=dia, 32=hora etc.), `REGR_ICPT`
+  e `CARDINALITY` de array, `ROW_COUNT()` e rejeita `IIF`; Firebird aceita
+  `CURRENT DATE/TIME/TIMESTAMP` com espaco; Oracle usa `DECODE`
+  condicional, `SYSDATE` sem parenteses, `CONVERT(texto, charset)` e
+  `CARDINALITY(COLLECT(...))`), JSON/MySQL (`JSON_PRETTY`, `JSON_QUOTE`,
   `JSON_UNQUOTE`, `JSON_KEYS`, `JSON_CONTAINS`, `JSON_CONTAINS_PATH`,
   `JSON_SET`, `JSON_REMOVE`, `JSON_SEARCH`, `JSONB_EXTRACT`, `JSON_DATAGUIDE`,
-  `JSON_TRANSFORM`, `REGEXP_SPLIT_TO_ARRAY`, `STRING_TO_ARRAY`, funcoes
+  `JSON_TRANSFORM`, `JSON_OBJECT_AGG*`/`JSONB_OBJECT_AGG*`
+  (`STRICT`/`UNIQUE`), `JSONB_SET_LAX` com `delete_key`,
+  `REGEXP_SPLIT_TO_ARRAY`, `STRING_TO_ARRAY`, funcoes
   tabulares `JSON_EACH`/`JSONB_EACH`/`JSON_TREE`/`JSONB_TREE`). Bordas
   conferidas: `JSON_TYPE` com tipos maiusculos (`OBJECT`, `INTEGER`, `DOUBLE`,
   `BOOLEAN`, `NULL`), `JSON_CONTAINS` com contencao profunda e path, `JSON_VALID`
@@ -198,10 +231,12 @@ conformidade cobrir o mesmo conjunto de cenarios.
   `SYS_CONTEXT`/`USERENV`) e
   formatos de `TO_CHAR` com mascaras numericas e timezone (`TZH`, `TZM`,
   `TZR`, `TZD`), `TO_NUMBER`/`DEC`, `DATE_FORMAT`, `TIME_FORMAT`,
-  `STR_TO_DATE`, `FROM_UNIXTIME`, `FROM_DAYS`, `GET_FORMAT` e `CONVERT_TZ`
+  `STR_TO_DATE`, `FROM_UNIXTIME`, `FROM_DAYS`, `GET_FORMAT`, `CONVERT(expr, tipo)`
+  e `CONVERT_TZ`
   (bordas: entrada invalida/format vazio -> `NULL`, offsets `UTC`/`GMT`/`SYSTEM`/`±HH:MM`),
   funcoes numericas (`BIN`, trigonometria, `DEGREES`, `RADIANS`, `EXP`, `LN`,
-  `LOG`, `LOG10`, `LOG2`, `PI`, `RAND`), agregados estatisticos/bitwise
+  `LOG`, `LOG10`, `LOG2`, `PI`, `RAND`; `LOG(x)` e base 10 no PostgreSQL e
+  logaritmo natural no MySQL/MariaDB), agregados estatisticos/bitwise
   (`STDDEV*`, `STDEV` amostral, `VARIANCE*`, `VAR*`, `BIT_AND`/`BIT_OR`/`BIT_XOR`,
   `BOOL_AND`/`BOOL_OR`/`EVERY`, `MEDIAN`, `ANY_VALUE`, `CV`, `CORR`, `COVAR_*`,
   `REGR_*`, `APPROX_*`, `STATS_*`), agregados de string/JSON
@@ -216,7 +251,8 @@ conformidade cobrir o mesmo conjunto de cenarios.
   `ISNUMERIC`, `ISDATE`, `LCM`, `DIV`, `ELT`, `MAKE_SET`, `EXPORT_SET`,
   `HEXTORAW`, `RAWTOHEX`, `FORMATMESSAGE`, `CONV`, `MAKE_*`, `EOMONTH`,
   `JULIANDAY`), regex (`REGEXP_LIKE`, `REGEXP_REPLACE`, `REGEXP_SUBSTR`,
-  `REGEXP_INSTR`, `REGEXP_COUNT`, `REGEXP_MATCH`, com posicao/ocorrencia/
+  `REGEXP_INSTR`, `REGEXP_COUNT`, `REGEXP_MATCH` (array de grupos no PostgreSQL),
+  `DECODE(texto, 'hex'/'base64')`, com posicao/ocorrencia/
   `return_option`/flags por provider) e plataforma (`NLS_*`, `NLSSORT`, `APPLOCK_*`,
   `FILE_*`, `CHECKSUM`/`BINARY_CHECKSUM`, `ORA_HASH`, `STANDARD_HASH`, `NEWID`,
   `SQUARE`, `REMAINDER`,
@@ -261,60 +297,180 @@ conformidade cobrir o mesmo conjunto de cenarios.
   `tools/function_coverage.py` e `FUNCTION_COVERAGE.md`.
 - Testes: 50 casos em `test_engine_native.py`, 71 em `test_engine_fidelity.py`,
   3 em `test_engine_provider_matrix.py`, 24 em `test_engine_parser_features.py`,
-  12 em `test_engine_core_features.py`, 8 em `test_engine_transactions_native.py`,
-  6 em `test_engine_plans.py`, 10 em `test_engine_ddl_scenarios.py`,
-  11 em `test_engine_provider_scenarios.py`, 13 em `test_engine_dml_scenarios.py`,
+  14 em `test_engine_core_features.py`, 8 em `test_engine_transactions_native.py`,
+  7 em `test_engine_plans.py`, 12 em `test_engine_ddl_scenarios.py`,
+  63 em `test_engine_provider_scenarios.py`, 13 em `test_engine_dml_scenarios.py`,
+  7 em `test_engine_procedure_signatures.py`,
+  12 em `test_engine_firebird_procedure_ddl.py`,
+  8 em `test_engine_mysql_functional_indexes.py`,
+  8 em `test_engine_mysql_partition_pruning.py`,
+  8 em `test_engine_sqlazure_metadata_scenarios.py`,
+  5 em `test_engine_sqlazure_versioned_functions.py`,
+  10 em `test_engine_mariadb_json_table_nested.py`,
+  7 em `test_engine_firebird_execute_block_loops.py`,
+  4 em `test_engine_mysql_json_aggregates.py`,
+  3 em `test_engine_mysql_binary_expression.py`,
+  4 em `test_engine_like_escape.py`,
+  13 em `test_engine_auto_dialect.py`,
+  2 em `test_engine_auto_firebird_functions.py`,
+  6 em `test_engine_auto_rownum.py`,
+  4 em `test_engine_postgresql_regex_log.py`,
+  6 em `test_engine_postgresql_function_families.py`,
+  10 em `test_engine_db2_scalar_functions.py`,
+  1 em `test_engine_firebird_temporal_keywords.py`,
+  1 em `test_engine_oracle_decode.py`,
+  3 em `test_engine_oracle_temporal_and_convert.py`,
+  4 em `test_engine_sqlserver_rowcount_batches.py`,
+  4 em `test_engine_mariadb_misc.py`,
+  3 em `test_engine_mariadb_json_table_strict.py`,
+  4 em `test_engine_mariadb_insert_extras.py`,
+  3 em `test_engine_mariadb_insert_select_returning.py`,
+  4 em `test_engine_mariadb_insert_modifiers.py`,
+  4 em `test_engine_sqlserver_ddl_validations.py`,
+  3 em `test_engine_sqlserver_parser_rules.py`,
+  2 em `test_engine_sqlserver_function_ddl.py`,
+  4 em `test_engine_sequence_ownership.py`,
+  3 em `test_engine_sqlserver_table_hints.py`,
+  6 em `test_engine_firebird_parser_edges.py`,  3 em `test_engine_sqlserver_option_hints.py`,
+  2 em `test_engine_mysql_update_from_join.py`,
+  6 em `test_engine_sqlserver_temp_tables.py`,
+  3 em `test_engine_mysql_datetimeoffset.py`,
+  5 em `test_engine_firebird_function_ddl.py`,
   13 em `test_engine_integrations.py`, 4 em `test_engine_schema.py`,
   3 em `test_engine_universal_equivalence.py`, 22 nas extensoes e 1 no
-  benchmark; 229 casos na suite do motor e 320 em `code/tests`.
+  benchmark; 472 casos na suite do motor e 563 em `code/tests`.
 - Inventario C#: `tools/test_inventory.py` mapeia 30 projetos e 4521 cenarios
-  `[Fact]`/`[Theory]` para os 28 arquivos Python, com relatorio em
+  `[Fact]`/`[Theory]` para os 65 arquivos Python, com relatorio em
   `TEST_INVENTORY.md`. Integracoes .NET sao marcadas como N/A e os equivalentes
   SQLAlchemy/DB-API/CLI ficam nas extensoes.
-- Compatibilidade de parser: `TOP` restrito a SQL Server/SQL Azure, `FIRST` a
+- Compatibilidade de parser: `TOP` em SQL Server/SQL Azure e no dialeto
+  Auto (junto com `FETCH FIRST`, `ILIKE`, `MEMBER OF`, `ROWNUM <= n`
+  normalizado para limite quando nao ha `OR`/`OFFSET`, `SYSDATE`,
+  identificadores entre colchetes, `SQL_CALC_FOUND_ROWS`,
+  `GROUP_CONCAT ... ORDER BY ... SEPARATOR`, `OPENJSON` escalar,
+  `DATEADD(... TO ...)`, `HASH`/`CRYPT_HASH ... USING`, `GEN_ID` e
+  `RDB$DATABASE`), `FIRST` a
   Firebird, `LIMIT` aos providers que o suportam, `ON CONFLICT` a
   SQLite/PostgreSQL, `ON DUPLICATE KEY` a MySQL/MariaDB, `RETURNING` a
   SQLite/PostgreSQL/MariaDB/Firebird, CTE `MATERIALIZED` a PostgreSQL e
-  `ALTER TABLE ADD ... NOT NULL DEFAULT NULL` rejeitado. `CREATE SEQUENCE
-  ... OWNED BY` do PostgreSQL e aceito e registrado. Versoes simuladas aplicam
+  `ALTER TABLE ADD ... NOT NULL DEFAULT NULL` rejeitado, `ALTER TABLE`
+  exige nome de objeto (sem alias/derived) e argumentos de tipo vazios ou com
+  virgula final sao rejeitados. `CREATE SEQUENCE
+  ... OWNED BY` do PostgreSQL e aceito, registrado e atualizado via
+  `ALTER SEQUENCE ... OWNED BY [NONE]. SQL Server, SQL Azure, Oracle, DB2,
+  Firebird e MariaDB rejeitam `OWNED BY`. Firebird aceita
+  `CREATE/ALTER/DROP GENERATOR`, `SET GENERATOR ... TO` e `GEN_ID`, com
+  `ALTER SEQUENCE RESTART WITH` restaurado por rollback/savepoint. SQL Server
+  e SQL Azure rejeitam `NEXTVAL`/`CURRVAL`/`SETVAL`/`LASTVAL` e exigem
+  `ORDER BY` ao usar `OFFSET`. MySQL
+  aceita `MATCH(...) AGAINST(... [IN BOOLEAN/NATURAL ...])` com termos
+  `+`/`-`, score inteiro, uso em `WHERE`/`ORDER BY`, alias e `LIMIT`
+  parametrizado. Versoes simuladas aplicam
   `feature_min_versions`: CTE/window no MySQL 8.0, `MATERIALIZED` no PostgreSQL,
   `ON CONFLICT`, `MERGE`, `RETURNING` no MariaDB 10.5, `OFFSET/FETCH` e
-  `SEQUENCE` no SQL Server 2012 e `JSON_TABLE` no MariaDB 10.6. Locking
+  `SEQUENCE` no SQL Server 2012 e `JSON_TABLE` no MariaDB 10.6. SQL Server e
+  SQL Azure aplicam gating por ano/compatibility level: window >= 2012/CL110,
+  `APPROX_*` >= 2019/CL150, `STRING_AGG`/`TRANSLATE` >= 2017/CL140,
+  JSON/`STRING_ESCAPE`/`COMPRESS`/`DECOMPRESS`/`DATEDIFF_BIG`/`SESSION_CONTEXT`
+  >= 2016/CL130 e `DATETRUNC`/`STRING_SPLIT` com `enable_ordinal` >=
+  2022/CL160, alem de `FORMAT`/`PARSE`/`TRY_PARSE`/`TRY_CONVERT`/`EOMONTH`/
+  `*FROMPARTS` >= 2012/CL110. Locking
   clauses `FOR UPDATE`/`FOR SHARE`/`NOWAIT`/`SKIP LOCKED`/`LOCK IN SHARE MODE`
   sao aceitas em MySQL/MariaDB/PostgreSQL e rejeitadas nos demais dialetos.
   `SELECT ... INTO` cria a tabela destino em SQL Server/SQL Azure/PostgreSQL e
   e rejeitado nos demais dialetos. Indices funcionais aceitam expressoes
   `((UPPER(col)))`, aplicam unicidade e sao removidos por `DROP INDEX`.
+  MySQL aceita indices multi-valued com `CAST(... AS CHAR(n) ARRAY)` em
+  `json_extract`/`->`, inclusive com charset introducer.
   MySQL aceita charset introducers (`_utf8mb4'...'`, `_cp850"..."`,
-  `_binary'...'`) em literais e expressoes de indice. `UPDATE ... FROM ... JOIN`
-  e `UPDATE ... JOIN ... SET` atualizam a partir de select derivado agregado,
-  incluindo materializacao de `SUM` com escala decimal. `DELETE ... USING`
+  `_binary'...'`) em literais e expressoes de indice. MySQL aceita `BINARY
+  expr` como coerção para bytes, tornando comparacoes case-sensitive.
+  MariaDB suporta `SOUNDS LIKE` via `SOUNDEX` e `_ROWID` quando a tabela tem
+  PK de coluna unica.
+  `UPDATE ... FROM ... JOIN` em PostgreSQL/SQL Server/SQL Azure e
+  `UPDATE ... JOIN ... SET` atualizam a partir de select derivado agregado,
+  incluindo materializacao de `SUM` com escala decimal; MySQL/MariaDB rejeitam
+  `UPDATE ... FROM ... JOIN`. `DELETE ... USING`
   aceita select derivado e `DELETE alias FROM ... JOIN` remove as linhas
   correspondentes em SQL Server/SQL Azure/MySQL/MariaDB. `ON CONFLICT` aceita
   `ON CONSTRAINT`, colunas alvo com `WHERE`, `DO UPDATE ... WHERE` e respeita
   `EXCLUDED`. MySQL/MariaDB aceitam `SQL_CALC_FOUND_ROWS`, `FOUND_ROWS()` e
-  `ROW_COUNT()`; PostgreSQL, Oracle, SQL Server e SQL Azure aceitam
-  `ROW_COUNT()`, SQL Server/SQL Azure tambem aceitam `FOUND_ROWS()` e SQLite
-  rejeita os dois helpers. `ON DUPLICATE KEY UPDATE` retorna `rowcount` 1 para
-  insert, 2 para update efetivo e 0 quando nao ha alteracao.
+  `ROW_COUNT()`; PostgreSQL e Oracle aceitam `ROW_COUNT()`; SQL Server e SQL
+  Azure aceitam `ROW_COUNT()`/`ROWCOUNT()`/`@@ROWCOUNT` e rejeitam
+  `FOUND_ROWS()`; SQLite
+  rejeita os dois helpers. `BEGIN`/`COMMIT`/`ROLLBACK`/`SAVEPOINT`/`RELEASE`
+  e `CALL` zeram `@@ROWCOUNT`/`ROWCOUNT()`/`CHANGES()`. `ON DUPLICATE KEY UPDATE` retorna `rowcount` 1 para
+  insert, 2 para update efetivo e 0 quando nao ha alteracao. MySQL aceita
+  `DEFAULT(col)` retornando o default declarado da coluna, table hints SQL Server
+  (`WITH (NOLOCK)`, `(NOLOCK)` sem `WITH`, `INDEX(...)`, `READPAST`, `OPTION (...)` no fim do SELECT) e index hints
+  (`USE`/`FORCE`/`IGNORE INDEX`), rejeitados nos demais dialetos.
+  `CREATE INDEX ... INCLUDE (...)` preserva colunas incluídas e rejeita
+  duplicidade, sobreposição com chave e colunas desconhecidas. `DROP INDEX`
+  sem `ON <tabela>` rejeita nomes ambíguos entre tabelas. MySQL implementa
+  `DATETIME(..., '+1 day')`, `SYSTEMDATE` e funcoes temporais em projecao
+  e `WHERE`. MySQL aplica gating de versao a `JSON_APPEND` (5.6-5.7),
+  `JSON_ARRAY_APPEND`/`JSON_MERGE*`/`JSON_OBJECTAGG` (>=5.6),
+  `JSON_STORAGE_SIZE` e `REGEXP_INSTR`/`REGEXP_LIKE`/`REGEXP_REPLACE`/
+  `REGEXP_SUBSTR` (>=8.0), alem de `JSON_OVERLAPS` (>=8.0). `MEMBER OF` exige
+  MySQL 8.0, `SLEEP(NULL)` retorna `NULL` e `DES`/`ENCODE`/`ENCRYPT` sao
+  rejeitados a partir de 8.0. `FORMAT_BYTES`, `FORMAT_PICO_TIME` e `GROUPING`
+  exigem MySQL 8.0; `RANDOM_BYTES`, `FROM_BASE64` e `TO_BASE64` exigem 5.6;
+  `INET6_ATON`/`INET6_NTOA` funcionam de 5.6 a 8.3; `UUID_TO_BIN`/`BIN_TO_UUID`
+  exigem 8.0 e `COMPRESS`/`UNCOMPRESS`/`UNCOMPRESSED_LENGTH` funcionam em
+  todas as versoes. `TRY_CAST(... AS SIGNED)`
+  retorna `NULL` para falha e `CAST(... AS UNSIGNED)` converte para inteiro;
+  `CAST(? AS JSON)` mantem `JSON_EXTRACT` funcional. Planos formatados incluem
+  `PlanWarningCounts`, `PlanSeverityHint` e `PlanDelta` quando ha plano anterior.
+  Oracle cobre `TO_TIMESTAMP_TZ`, `TO_CHAR` numerico, `TO_NUMBER` com parenteses,
+  `ADD_MONTHS`, `HEXTORAW`/`RAWTOHEX`, `REGEXP_*` e `USER` sem parenteses.
+  Oracle tambem cobre `FROM_TZ`, `NEXT_DAY`, `NEW_TIME`, `SYS_EXTRACT_UTC`,
+  `SESSIONTIMEZONE`, `CON_*_TO_ID`, `ROWIDTOCHAR`, `USERENV`,
+  `ORA_INVOKING_USER` e `VALIDATE_CONVERSION`. MySQL cobre o catalogo de
+  string/math (`SUBSTRING`, `REPLACE`, `FIND_IN_SET`, `OCT`, `ORD`,
+  `PERIOD_ADD`/`PERIOD_DIFF`, `PI`, `POWER`, `QUOTE`, `REPEAT`). MySQL tambem
+  cobre `ROUND`/`RPAD`/`SEC_TO_TIME`/`SHA`/`SHA1`/`SHA2`/`SIN`/`SOUNDEX`/
+  `SPACE`/`SQRT`. MySQL tambem cobre `LAST_INSERT_ID()`/`LAST_INSERT_ID(valor)`,
+  `LAST_DAY`, `LOCATE`, `LN`/`LOG`/`LOG10`/`LOG2`, `LPAD`, `MAKEDATE`,
+  `MAKETIME`, `MICROSECOND` e `MD5`. MySQL tambem cobre `INSERT ... SELECT`,
+  alias com backtick sem `AS` e upsert JSON com `CAST(? AS JSON)`. MySQL
+  tambem cobre `SUBDATE`, `SUBTIME`, `SUBSTRING_INDEX`, `TIME_FORMAT`,
+  `TIME_TO_SEC`, `TIMEDIFF`, `TAN` e `SYSTEM_USER`. MySQL tambem cobre
+  `COALESCE`, `IFNULL`, `IF`, `TRIM`, `CHAR_LENGTH`, `LOWER`/`UPPER` e
+  `SUBSTRING`/`LENGTH`/`REPLACE`. SQL Server cobre `PERCENTILE_CONT/DISC`,
+  `STRING_AGG ... WITHIN GROUP`, `APPROX_COUNT_DISTINCT`, `STDEV`/`STDEVP`/
+  `VAR`/`VARP`, `DIFFERENCE`, `SQUARE` e `ERROR_*`. SQL Server tambem cobre
+  `JSON_QUERY` com e sem path, `JSON_VALUE` escalar, modificadores
+  `strict`/`append`, limite de 4000 caracteres e `JSON_MODIFY` com SET,
+  REMOVE e APPEND. MySQL tambem cobre `UUID_SHORT` monotonico/Int64 e helpers
+  de data, semana e variancia. Firebird cobre `EXTRACT` com
+  `WEEK`/`WEEKDAY`/`YEARDAY`/`MILLISECOND`, `DECODE`, `MAXVALUE`/`MINVALUE`,
+  `ASCII_*`/`UNICODE_*`, `HEX*`/`BASE64_*`, `CRYPT_HASH`/`HASH`, `BIN_*`,
+  `OVERLAY`, `SUBSTRING FROM/FOR`, `DATEADD ... TO`, `RDB$SET_CONTEXT`/
+  `RDB$GET_CONTEXT` (`SYSTEM`/`USER_SESSION`/`USER_TRANSACTION`),
+  `SQLSTATE`/`SQLCODE`/`GDSCODE`/`RESETTING` e
+  `TODAY`/`TOMORROW`/`YESTERDAY`/`NOW`. Procedures e `EXECUTE BLOCK` tambem
+  cobrem `EXECUTE STATEMENT` com bindings nomeados, transacao autonoma/comum,
+  fonte externa aceita, identidade externa refletida em `CURRENT_USER`/
+  `CURRENT_ROLE`, loops com cursor, `BREAK`/`EXIT`, blocos aninhados e handlers
+  de excecao por codigo, estado, GDS e nome logico.
   `ALTER TABLE ADD COLUMN` com default preenche linhas existentes e rejeita
   `NOT NULL DEFAULT NULL` e coluna duplicada. `EXECUTE BLOCK` aceita
   parametros declarados com default/`?`, `RETURNS` e soma o `rowcount` das DML
   internas. Procedures Firebird aceitam declaracoes antes do `BEGIN`, `RETURNS`
   e `SELECT ... INTO`/`FOR SELECT ... INTO` no corpo.
 - Auditoria: `tools/catalog_audit.py` agora le registros multilinha e atributos
-  `[ScalarFunction]`, comparando 692 funcoes C# com 764 nomes nativos, sem nomes
+  `[ScalarFunction]`, comparando 692 funcoes C# com 788 nomes nativos, sem nomes
   ausentes. A auditoria revelou 168 nomes que nao estavam no catalogo nativo;
   todos foram implementados ou documentados como stub `NULL` equivalente ao C#.
   Os 99 stubs sao verificados como `NULL` em 150 combinacoes provider/funcao por
   `test_engine_stub_contracts.py`.
 - Cobertura: `tools/function_coverage.py --trace` executa as suites normal,
   `mysql -> mariadb` e `sqlserver -> sqlazure`, registrando cada funcao
-  realmente avaliada pelo motor nativo. Resultado: 762 de 764 funcoes
+  realmente avaliada pelo motor nativo. Resultado: 787 de 788 funcoes
   executadas, 99 stubs documentados do C#, 2 construcoes de sintaxe
   (`DEFAULT`, `EXTRACT`) e 0 sem cobertura ou justificativa.
 - Matriz por provider sem lacunas nos nomes especificos: MariaDB 140/140,
-  SQL Azure 86/86, DB2 84/84 e Firebird 4/4. As 320 funcoes universais
+  SQL Azure 84/84, PostgreSQL 58/58, DB2 84/84 e Firebird 25/25. As 329 funcoes universais
   compartilhadas sao exercitadas pela matriz escalar/agregada comum e pelo
   trace unico, com 319 exercitadas e 1 stub documentado. A equivalencia de
   implementacao e verificada por `test_engine_universal_equivalence.py`:

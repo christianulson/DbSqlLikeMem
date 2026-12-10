@@ -307,6 +307,16 @@ class ParserFeatureTests(unittest.TestCase):
         )
         for provider in providers:
             with self.subTest(provider=provider):
+                token_type = (
+                    str
+                    if provider in {"oracle", "db2", "firebird"}
+                    else UUID
+                )
+                expected_token = (
+                    ""
+                    if provider in {"oracle", "db2", "firebird"}
+                    else UUID(int=0)
+                )
                 with NativeDatabase(provider) as database, database.session() as connection:
                     database.add_procedure(
                         ProcedureDef(
@@ -317,7 +327,7 @@ class ParserFeatureTests(unittest.TestCase):
                                 ProcedureParameter("ratio", float),
                                 ProcedureParameter("balance", Decimal),
                                 ProcedureParameter("active", bool),
-                                ProcedureParameter("token", UUID),
+                                ProcedureParameter("token", token_type),
                                 ProcedureParameter("expires_at", datetime),
                                 ProcedureParameter("message", str),
                             ),
@@ -335,7 +345,7 @@ class ParserFeatureTests(unittest.TestCase):
                             0.0,
                             Decimal(0),
                             False,
-                            UUID(int=0),
+                            expected_token,
                             datetime.min,
                             "",
                             0,

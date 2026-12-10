@@ -255,6 +255,55 @@ class DdlScenarioTests(unittest.TestCase):
                 [(1, "Hello"), (2, "World")],
             )
 
+    def test_index_include_and_validation(self) -> None:
+        from dbsqllikemem.engine import ProgrammingError
+
+        for provider in ("mysql", "sqlserver", "postgresql"):
+            with self.subTest(provider=provider):
+                with NativeDatabase(provider) as database, database.session() as connection:
+                    connection.execute(
+                        "CREATE TABLE index_include (a INT, b INT, c INT)"
+                    )
+                    connection.execute(
+                        "CREATE INDEX ix_include ON index_include (a) "
+                        "INCLUDE (b, c)"
+                    )
+                    table = database.database.get_schema().get_table(
+                        "index_include"
+                    )
+                    index = table.try_get_index("ix_include")
+                    self.assertIsNotNone(index)
+                    self.assertEqual(index.include_columns, ("b", "c"))
+                    for sql in (
+                        "CREATE INDEX ix_dup ON index_include (a, a)",
+                        "CREATE INDEX ix_inc_dup ON index_include (a) "
+                        "INCLUDE (b, b)",
+                        "CREATE INDEX ix_overlap ON index_include (a) "
+                        "INCLUDE (a)",
+                        "CREATE INDEX ix_missing ON index_include (zz)",
+                        "CREATE INDEX ix_missing_inc ON index_include (a) "
+                        "INCLUDE (zz)",
+                    ):
+                        with self.subTest(sql=sql):
+                            with self.assertRaises(ProgrammingError):
+                                connection.execute(sql)
+
+    def test_drop_index_ambiguous_requires_table(self) -> None:
+        from dbsqllikemem.engine import ProgrammingError
+
+        for provider in ("mysql", "postgresql"):
+            with self.subTest(provider=provider):
+                with NativeDatabase(provider) as database, database.session() as connection:
+                    connection.execute("CREATE TABLE drop_a (id INT, v INT)")
+                    connection.execute("CREATE TABLE drop_b (id INT, v INT)")
+                    connection.execute("CREATE INDEX ix_drop_v ON drop_a (v)")
+                    connection.execute("CREATE INDEX ix_drop_v ON drop_b (v)")
+                    with self.assertRaises(ProgrammingError):
+                        connection.execute("DROP INDEX ix_drop_v")
+                    connection.execute("DROP INDEX ix_drop_v ON drop_a")
+                    connection.execute("DROP INDEX ix_drop_v")
+                    connection.execute("DROP INDEX IF EXISTS ix_drop_v")
+
     def test_window_ranking_functions(self) -> None:
         for provider in PROVIDERS:
             with self.subTest(provider=provider):

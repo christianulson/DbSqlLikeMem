@@ -184,7 +184,13 @@ class ExecutionPlan:
             f"elapsedMsDelta:{self.elapsed_ms - previous.elapsed_ms:+g}"
         )
 
-    def format_text(self, locale: str = "en") -> str:
+    def format_text(
+        self,
+        locale: str = "en",
+        *,
+        previous: "ExecutionPlan | None" = None,
+        context: str = "dev",
+    ) -> str:
         """Render the plan using stable C# metadata line labels."""
 
         labels = _PLAN_LABELS.get(locale, _PLAN_LABELS["en"])
@@ -201,19 +207,25 @@ class ExecutionPlan:
             f"- {labels['performance_band']}: {self.performance_band}",
         ]
         if self.warnings:
+            level = "Info" if context == "dev" else "Warning"
             lines.extend(
                 (
                     f"- {labels['risk_score']}: {self.risk_score}",
                     f"- {labels['quality_grade']}: {self.quality_grade}",
                     f"- {labels['warning_summary']}: {self.warning_summary}",
+                    f"- {labels['warning_counts']}: "
+                    f"high:0;warning:{len(self.warnings)};info:0",
                     f"- {labels['primary_warning']}: {self.primary_warning}",
                     f"- {labels['primary_cause_group']}: {self.primary_cause_group}",
+                    f"- {labels['severity_hint']}: context:{context};level:{level}",
                 )
             )
         if self.top_actions:
             lines.append(
                 f"- {labels['top_actions']}: {';'.join(self.top_actions)}"
             )
+        if previous is not None:
+            lines.append(f"- {labels['delta']}: {self.delta_from(previous)}")
         return "\n".join(lines)
 
     def __str__(self) -> str:
@@ -248,6 +260,9 @@ _PLAN_LABELS = {
         "primary_warning": "PlanPrimaryWarning",
         "primary_cause_group": "PlanPrimaryCauseGroup",
         "top_actions": "PlanTopActions",
+        "delta": "PlanDelta",
+        "severity_hint": "PlanSeverityHint",
+        "warning_counts": "PlanWarningCounts",
     },
     "pt": {
         "input_tables": "TabelasEntrada",
@@ -266,6 +281,9 @@ _PLAN_LABELS = {
         "primary_warning": "AlertaPrimarioPlano",
         "primary_cause_group": "GrupoCausaPrimariaPlano",
         "top_actions": "AcoesPrioritariasPlano",
+        "delta": "DeltaPlano",
+        "severity_hint": "DicaSeveridadePlano",
+        "warning_counts": "ContagemAlertasPlano",
     },
     "es": {
         "input_tables": "TablasEntrada",
@@ -284,6 +302,9 @@ _PLAN_LABELS = {
         "primary_warning": "AlertaPrimariaPlan",
         "primary_cause_group": "GrupoCausaPrimariaPlan",
         "top_actions": "AccionesPrioritariasPlan",
+        "delta": "DeltaPlan",
+        "severity_hint": "SugerenciaSeveridadPlan",
+        "warning_counts": "ConteoAlertasPlan",
     },
     "fr": {
         "input_tables": "TablesEntree",
@@ -302,6 +323,9 @@ _PLAN_LABELS = {
         "primary_warning": "AlertePrimairePlan",
         "primary_cause_group": "GroupeCausePrimairePlan",
         "top_actions": "ActionsPrioritairesPlan",
+        "delta": "DeltaPlan",
+        "severity_hint": "IndicationSeveritePlan",
+        "warning_counts": "ComptageAlertesPlan",
     },
     "it": {
         "input_tables": "TabelleIngresso",
@@ -320,6 +344,9 @@ _PLAN_LABELS = {
         "primary_warning": "AvvisoPrimarioPiano",
         "primary_cause_group": "GruppoCausaPrimariaPiano",
         "top_actions": "AzioniPrioritariePiano",
+        "delta": "DeltaPiano",
+        "severity_hint": "SuggerimentoSeveritaPiano",
+        "warning_counts": "ConteggioAvvisiPiano",
     },
     "de": {
         "input_tables": "Eingabetabellen",
@@ -338,6 +365,9 @@ _PLAN_LABELS = {
         "primary_warning": "PlanPrimaerWarnung",
         "primary_cause_group": "PlanPrimaereUrsachengruppe",
         "top_actions": "PlanTopAktionen",
+        "delta": "PlanDelta",
+        "severity_hint": "PlanSchweregradHinweis",
+        "warning_counts": "PlanWarnungsAnzahl",
     },
 }
 
@@ -817,6 +847,7 @@ class NativeConnection:
         self._isolation = isolation
         self._transaction_snapshot = self._database.database.snapshot()
         self._savepoints.clear()
+        self._reset_rowcount()
 
     def begin_transaction(
         self,
@@ -842,9 +873,11 @@ class NativeConnection:
 
     def _commit_state(self) -> None:
         if self._transaction_snapshot is None:
+            self._reset_rowcount()
             return
         self._transaction_snapshot = None
         self._savepoints.clear()
+        self._reset_rowcount()
 
     def rollback(self) -> None:
         """Restore the state captured when the transaction started."""
@@ -860,10 +893,18 @@ class NativeConnection:
 
     def _rollback_state(self) -> None:
         if self._transaction_snapshot is None:
+            self._reset_rowcount()
             return
         self._database.database.restore(self._transaction_snapshot)
         self._transaction_snapshot = None
         self._savepoints.clear()
+        self._reset_rowcount()
+
+    def _reset_rowcount(self) -> None:
+        """Reset row-count probes after transaction control statements."""
+
+        self._last_rowcount = 0
+        self._executor.last_rowcount = 0
 
     def savepoint(self, name: str) -> None:
         """Capture a named savepoint inside the active transaction."""
@@ -873,6 +914,7 @@ class NativeConnection:
             raise ValueError("savepointName cannot be blank")
         key = name.casefold()
         self._savepoints[key] = self._database.database.snapshot()
+        self._reset_rowcount()
 
     def rollback_to(self, name: str) -> None:
         """Restore a named savepoint without releasing it."""
@@ -885,6 +927,7 @@ class NativeConnection:
         if snapshot is None:
             raise errors.ProgrammingError(f"Savepoint '{name}' does not exist", provider=self.provider)
         self._database.database.restore(snapshot)
+        self._reset_rowcount()
 
     def release(self, name: str) -> None:
         """Release a named savepoint."""
@@ -902,6 +945,7 @@ class NativeConnection:
         if key not in self._savepoints:
             raise errors.ProgrammingError(f"Savepoint '{name}' does not exist", provider=self.provider)
         del self._savepoints[key]
+        self._reset_rowcount()
 
     def _execute_statements(self, sql: str, parameters: object) -> list[ResultSet]:
         messages.set_locale(self.locale)
@@ -962,6 +1006,7 @@ class NativeConnection:
         kind = statement.kind
         if kind == "begin":
             if self._transaction_snapshot is not None:
+                self._reset_rowcount()
                 return
             self.begin()
         elif kind == "commit":

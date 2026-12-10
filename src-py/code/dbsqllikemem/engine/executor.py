@@ -8,7 +8,7 @@ nullability, primary key, then row publication.
 from __future__ import annotations
 
 from dataclasses import dataclass, field, replace
-from datetime import date, datetime, time, timezone
+from datetime import date, datetime, time, timedelta, timezone
 from decimal import Decimal
 from functools import cmp_to_key
 import json
@@ -16,6 +16,7 @@ import math
 import os
 import re
 import socket
+import sys
 from zlib import crc32
 from typing import Any, Iterable, Mapping, Sequence
 
@@ -95,7 +96,13 @@ AGGREGATE_FUNCTIONS = frozenset(
         "JSON_OBJECTAGG",
         "JSON_GROUP_OBJECT",
         "JSON_OBJECT_AGG",
+        "JSON_OBJECT_AGG_STRICT",
+        "JSON_OBJECT_AGG_UNIQUE",
+        "JSON_OBJECT_AGG_UNIQUE_STRICT",
         "JSONB_OBJECT_AGG",
+        "JSONB_OBJECT_AGG_STRICT",
+        "JSONB_OBJECT_AGG_UNIQUE",
+        "JSONB_OBJECT_AGG_UNIQUE_STRICT",
         "ARRAY_AGG",
         "COLLECT",
         "PERCENTILE",
@@ -149,6 +156,39 @@ def _temporal_part(name: str, value: object) -> object:
         return int(text[5:7])
     if name == "DAY" and len(text) >= 10 and text[8:10].isdigit():
         return int(text[8:10])
+    return None
+
+
+def _firebird_temporal_part(name: str, value: object) -> object:
+    """Extract the Firebird EXTRACT fields that differ from generic parts."""
+
+    if isinstance(value, time):
+        if name == "MILLISECOND":
+            return value.microsecond // 1000
+        if name == "MICROSECOND":
+            return value.microsecond
+        return None
+    if isinstance(value, datetime):
+        moment = value
+    elif isinstance(value, date):
+        moment = datetime(value.year, value.month, value.day)
+    elif isinstance(value, str):
+        try:
+            moment = datetime.fromisoformat(value.strip())
+        except ValueError:
+            return None
+    else:
+        return None
+    if name == "WEEK":
+        return moment.isocalendar()[1]
+    if name == "WEEKDAY":
+        return (moment.weekday() + 1) % 7
+    if name == "YEARDAY":
+        return moment.timetuple().tm_yday - 1
+    if name == "MILLISECOND":
+        return moment.microsecond // 1000
+    if name == "MICROSECOND":
+        return moment.microsecond
     return None
 
 
@@ -211,6 +251,19 @@ class Scope:
         """Resolve a column value and its metadata."""
 
         key = identifier_key(name)
+        if key == "_rowid":
+            for source in self.sources:
+                if qualifier is not None and not self.matches(
+                    source, qualifier
+                ):
+                    continue
+                provider = source.table.schema.database.provider
+                primary_key = source.table.primary_key
+                if provider == "mariadb" and len(primary_key) == 1:
+                    column = primary_key[0]
+                    if source.row is None:
+                        return None, column
+                    return source.row[column.ordinal], column
         matches: list[tuple[RowSource, ColumnDef]] = []
         for source in self.sources:
             if not self.matches(source, qualifier):
@@ -284,10 +337,63 @@ class GroupScope:
     def visible_columns(self, qualifier: str | None = None) -> list[tuple[RowSource, ColumnDef]]:
         return self.first.visible_columns(qualifier) if self.first is not None else []
 
-    def aggregate(self, name: str, args: Sequence[ast.Expr], distinct: bool) -> object:
+    def _string_aggregate_rows(
+        self, within_order_by: Sequence[ast.OrderByItem]
+    ) -> list[Scope]:
+        """Order rows for STRING_AGG/LISTAGG WITHIN GROUP."""
+
+        rows = list(self.rows)
+        if not within_order_by:
+            return rows
+
+        def compare(left: Scope, right: Scope) -> int:
+            for item in within_order_by:
+                left_value = self.executor.evaluate(item.expr, left)
+                right_value = self.executor.evaluate(item.expr, right)
+                comparison = self.executor._compare_order_values(
+                    left_value, right_value, item
+                )
+                if comparison:
+                    return comparison
+            return 0
+
+        rows.sort(key=cmp_to_key(compare))
+        return rows
+
+    def aggregate(
+        self,
+        name: str,
+        args: Sequence[ast.Expr],
+        distinct: bool,
+        within_order_by: Sequence[ast.OrderByItem] = (),
+    ) -> object:
         """Evaluate an aggregate function over the group rows."""
 
         upper = name.upper()
+        if self.executor.dialect.name in {"mysql", "mariadb"}:
+            if (
+                upper in {"JSON_OBJECTAGG", "JSON_ARRAYAGG"}
+                and self.executor.dialect.version_tuple < (5, 6)
+            ):
+                raise errors.UnsupportedFeatureError(
+                    f"{upper} is not supported in this MySQL version",
+                    provider=self.executor.dialect.name,
+                    code=None,
+                )
+        if self.executor.dialect.name in {"sqlserver", "sqlazure"}:
+            version = self.executor.dialect.sqlserver_year
+            if upper.startswith("APPROX_") and version < 2019:
+                raise errors.UnsupportedFeatureError(
+                    f"{upper} is not supported in this SQL Server version",
+                    provider=self.executor.dialect.name,
+                    code=None,
+                )
+            if upper == "STRING_AGG" and version < 2017:
+                raise errors.UnsupportedFeatureError(
+                    "STRING_AGG is not supported in this SQL Server version",
+                    provider=self.executor.dialect.name,
+                    code=None,
+                )
         if upper == "GROUPING":
             if args and isinstance(args[0], ast.ColumnRef):
                 return (
@@ -377,7 +483,7 @@ class GroupScope:
             slope = sxy / sxx
             if upper == "REGR_SLOPE":
                 return slope
-            if upper == "REGR_INTERCEPT":
+            if upper in {"REGR_INTERCEPT", "REGR_ICPT"}:
                 return mean_y - slope * mean_x
             if upper == "REGR_R2":
                 return None if syy == 0 else (sxy * sxy) / (sxx * syy)
@@ -440,7 +546,7 @@ class GroupScope:
                     separator = "" if value is None else str(value)
             values = [
                 value
-                for row in self.rows
+                for row in self._string_aggregate_rows(within_order_by)
                 if (value := self.executor.evaluate(args[0], row)) is not None
             ]
             if distinct:
@@ -479,7 +585,13 @@ class GroupScope:
             "JSON_OBJECTAGG",
             "JSON_GROUP_OBJECT",
             "JSON_OBJECT_AGG",
+            "JSON_OBJECT_AGG_STRICT",
+            "JSON_OBJECT_AGG_UNIQUE",
+            "JSON_OBJECT_AGG_UNIQUE_STRICT",
             "JSONB_OBJECT_AGG",
+            "JSONB_OBJECT_AGG_STRICT",
+            "JSONB_OBJECT_AGG_UNIQUE",
+            "JSONB_OBJECT_AGG_UNIQUE_STRICT",
         }:
             if len(args) < 2:
                 return None
@@ -699,9 +811,14 @@ class Executor:
         self.last_sequence_value: int | None = None
         self.last_insert_id: int | None = None
         self.temp_schema: SchemaMock | None = None
+        self.global_temp_schema = getattr(database, "global_temp_schema", None)
         self.python_functions: dict[str, tuple[int, object]] = {}
         self.procedure_scope: object | None = None
         self.procedure_error_message: str | None = None
+        self.dynamic_user: str | None = None
+        self.dynamic_role: str | None = None
+        self.user_session_context: dict[str, object] = {}
+        self.user_transaction_context: dict[str, object] = {}
         self._cte_scope: dict[str, TableMock] = {}
         self._outer_scope: object | None = None
         self._window_scopes: list[Scope] | None = None
@@ -712,6 +829,7 @@ class Executor:
         self._trigger_new: tuple[object, ...] | None = None
         self._trigger_old_table: TableMock | None = None
         self._trigger_new_table: TableMock | None = None
+        self._trigger_event: str | None = None
         self._trigger_depth = 0
 
     # --- entry point -----------------------------------------------------
@@ -1003,6 +1121,7 @@ class Executor:
             )
         if aggregate:
             groups: list[GroupScope] = []
+            group_by = self._group_by_expressions(statement)
             if statement.grouping_sets:
                 all_keys = {
                     identifier_key(expr.name)
@@ -1034,7 +1153,7 @@ class Executor:
             elif statement.group_by:
                 buckets: dict[tuple[object, ...], list[Scope]] = {}
                 for scope in scopes:
-                    key = tuple(self.evaluate(expr, scope) for expr in statement.group_by)
+                    key = tuple(self.evaluate(expr, scope) for expr in group_by)
                     buckets.setdefault(
                         _group_key(key, self.dialect.text_case_insensitive), []
                     ).append(scope)
@@ -1144,7 +1263,19 @@ class Executor:
                 rows=[item[0] for item in projected],
                 rowcount=len(projected),
             )
-            schema = self.database.get_schema(statement.into.schema)
+            schema = (
+                self.global_temp_schema
+                if (
+                    self.global_temp_schema is not None
+                    and statement.into.name.startswith("##")
+                )
+                else self.temp_schema
+                if (
+                    self.temp_schema is not None
+                    and statement.into.name.startswith("#")
+                )
+                else self.database.get_schema(statement.into.schema)
+            )
             if schema.try_get_table(statement.into.name) is not None:
                 raise errors.ProgrammingError(
                     errors.table_already_exists(statement.into.name),
@@ -1156,14 +1287,11 @@ class Executor:
             return ResultSet(rowcount=len(result.rows))
 
         if statement.for_json:
-            names = [column.name for column in columns or ()]
-            documents = [
-                {name: row[index] for index, name in enumerate(names)}
-                for row in (item[0] for item in projected)
-            ]
-            payload: object = documents
-            if statement.for_json.endswith(":RAW") and len(documents) == 1:
-                payload = documents[0]
+            payload = self._for_json_payload(
+                statement,
+                columns or (),
+                projected,
+            )
             return ResultSet(
                 columns=(ColumnInfo("JSON", DbType.STRING, 4000),),
                 rows=[(json.dumps(payload, default=self._json_default),)],
@@ -1175,6 +1303,189 @@ class Executor:
             rows=[item[0] for item in projected],
             rowcount=len(projected),
         )
+
+    def _for_json_payload(
+        self,
+        statement: ast.SelectStatement,
+        columns: tuple[ColumnInfo, ...],
+        projected: Sequence[tuple[tuple[object, ...], object]],
+    ) -> object:
+        spec = statement.for_json or ""
+        parts = spec.split(":")
+        mode = parts[0].upper()
+        raw = "RAW" in parts
+        include_nulls = "NULLS" in parts
+        root = next(
+            (part[5:] for part in parts if part.startswith("ROOT=")),
+            None,
+        )
+        names = [column.name for column in columns]
+        rows = [item[0] for item in projected]
+        if mode == "AUTO":
+            documents = self._for_json_auto_documents(
+                statement,
+                names,
+                rows,
+                include_nulls,
+            )
+        else:
+            documents = [
+                self._for_json_path_document(
+                    statement,
+                    names,
+                    row,
+                    include_nulls,
+                )
+                for row in rows
+            ]
+        payload: object = documents
+        if raw:
+            payload = documents[0] if len(documents) == 1 else documents
+        if root is not None:
+            payload = {root: payload}
+        return payload
+
+    def _for_json_value(self, value: object) -> object:
+        if isinstance(value, str):
+            stripped = value.lstrip()
+            if stripped.startswith(("{", "[")):
+                try:
+                    return json.loads(value)
+                except (TypeError, ValueError):
+                    pass
+        return value
+
+    def _for_json_path_document(
+        self,
+        statement: ast.SelectStatement,
+        names: Sequence[str],
+        row: Sequence[object],
+        include_nulls: bool,
+    ) -> dict[str, object]:
+        document: dict[str, object] = {}
+        seen_parents: set[tuple[str, ...]] = set()
+        previous_path: tuple[str, ...] = ()
+        for name, value in zip(names, row):
+            if value is None and not include_nulls:
+                continue
+            path = tuple(part for part in name.split(".")) if "." in name else (name,)
+            if len(path) > 1:
+                parent = path[:-1]
+                if parent in seen_parents and not (
+                    len(previous_path) >= len(parent)
+                    and previous_path[: len(parent)] == parent
+                ):
+                    raise errors.ProgrammingError(
+                        "FOR JSON PATH conflicting nested alias order: "
+                        f"{name}"
+                    )
+                seen_parents.add(parent)
+            target = document
+            for part in path[:-1]:
+                current = target.get(part)
+                if current is None:
+                    current = {}
+                    target[part] = current
+                elif not isinstance(current, dict):
+                    raise errors.ProgrammingError(
+                        "FOR JSON PATH conflicting nested alias: "
+                        f"{name}"
+                    )
+                target = current
+            target[path[-1]] = self._for_json_value(value)
+            previous_path = path
+        return document
+
+    def _for_json_auto_documents(
+        self,
+        statement: ast.SelectStatement,
+        names: Sequence[str],
+        rows: Sequence[Sequence[object]],
+        include_nulls: bool,
+    ) -> list[dict[str, object]]:
+        root_alias = None
+        for item in statement.items:
+            expression = item.expr
+            if isinstance(expression, ast.ColumnRef) and expression.qualifier:
+                root_alias = expression.qualifier
+                break
+        if root_alias is None:
+            return [
+                {
+                    name: self._for_json_value(value)
+                    for name, value in zip(names, row)
+                    if include_nulls or value is not None
+                }
+                for row in rows
+            ]
+        grouped: dict[str, tuple[dict[str, object], dict[str, list[object]]]] = {}
+        order: list[str] = []
+        for row in rows:
+            root_document: dict[str, object] = {}
+            nested: dict[str, dict[str, object]] = {}
+            for index, (item, value) in enumerate(zip(statement.items, row)):
+                expression = item.expr
+                if (
+                    isinstance(expression, ast.ColumnRef)
+                    and expression.qualifier
+                ):
+                    alias = expression.qualifier
+                    if alias.casefold() == root_alias.casefold():
+                        if value is not None or include_nulls:
+                            root_document[expression.name] = self._for_json_value(
+                                value
+                            )
+                    else:
+                        nested.setdefault(alias, {})[expression.name] = (
+                            self._for_json_value(value)
+                        )
+                elif value is not None or include_nulls:
+                    key = item.alias or (
+                        names[index] if index < len(names) else f"column{index}"
+                    )
+                    root_document[key] = self._for_json_value(value)
+            group_key = json.dumps(root_document, sort_keys=True, default=str)
+            if group_key not in grouped:
+                grouped[group_key] = (root_document, {})
+                order.append(group_key)
+            for alias, nested_document in nested.items():
+                if all(value is None for value in nested_document.values()):
+                    continue
+                grouped[group_key][1].setdefault(alias, []).append(
+                    nested_document
+                )
+        documents: list[dict[str, object]] = []
+        for group_key in order:
+            root_document, nested_arrays = grouped[group_key]
+            for alias, values in nested_arrays.items():
+                root_document[alias] = values
+            documents.append(root_document)
+        return documents
+
+    def _group_by_expressions(
+        self, statement: ast.SelectStatement
+    ) -> list[ast.Expr]:
+        """Resolve GROUP BY ordinals for dialects that support them."""
+
+        if self.dialect.name not in {
+            "sqlite",
+            "mysql",
+            "mariadb",
+            "postgresql",
+        }:
+            return list(statement.group_by)
+        resolved: list[ast.Expr] = []
+        for expression in statement.group_by:
+            if (
+                isinstance(expression, ast.Literal)
+                and isinstance(expression.value, int)
+                and not isinstance(expression.value, bool)
+                and 1 <= expression.value <= len(statement.items)
+            ):
+                resolved.append(statement.items[expression.value - 1].expr)
+            else:
+                resolved.append(expression)
+        return resolved
 
     def partition_candidates(self, expr: ast.Expr | None, table: TableMock) -> set[str] | None:
         """Return partitions that can satisfy a predicate, or ``None`` when unknown."""
@@ -1278,9 +1589,14 @@ class Executor:
                 return None
             from .db_types import like as like_match
 
+            case_insensitive = (
+                expr.case_insensitive
+                if expr.case_insensitive is not None
+                else self.dialect.like_case_insensitive
+            )
             result: set[str] = set()
             for partition in table.partitions:
-                if any(like_match(candidate, pattern, case_insensitive=self.dialect.like_case_insensitive) for candidate in partition.values):
+                if any(like_match(candidate, pattern, case_insensitive=case_insensitive) for candidate in partition.values):
                     result.add(partition.name)
             return self._complement_partitions(table, result) if expr.negated else result
         return None
@@ -1345,7 +1661,7 @@ class Executor:
         for partition in table.partitions:
             low = previous
             high = partition.bound
-            if (low is None or self._compare(high_value, low) > 0) and (
+            if (low is None or self._compare(high_value, low) >= 0) and (
                 high is None or self._compare(low_value, high) < 0
             ):
                 result.add(partition.name)
@@ -1568,19 +1884,81 @@ class Executor:
             )
             return f"{label}_{aggregate_label}"
 
-        infos = tuple(_column_info(column) for column in group_columns) + tuple(
-            ColumnInfo(
-                output_name(index, value, aggregate_index),
-                DbType.INT64
-                if aggregates[aggregate_index].name.upper()
-                in {"COUNT", "COUNT_BIG"}
-                else DbType.DECIMAL,
-                None,
-                2
-                if aggregates[aggregate_index].name.upper()
-                not in {"COUNT", "COUNT_BIG"}
-                else None,
+        aggregate_value_columns: list[ColumnDef | None] = []
+        for aggregate in aggregates:
+            value_column = None
+            if aggregate.args and isinstance(aggregate.args[0], ast.ColumnRef):
+                value_column = base.try_get_column(aggregate.args[0].name)
+            aggregate_value_columns.append(value_column)
+
+        def aggregate_info(
+            value_index: int,
+            pivot_value: str,
+            aggregate_index: int,
+        ) -> ColumnInfo:
+            aggregate = aggregates[aggregate_index]
+            name = aggregate.name.upper()
+            if name == "COUNT_BIG":
+                return ColumnInfo(
+                    output_name(value_index, pivot_value, aggregate_index),
+                    DbType.INT64,
+                )
+            if name == "COUNT":
+                return ColumnInfo(
+                    output_name(value_index, pivot_value, aggregate_index),
+                    DbType.INT32,
+                )
+            if name in {
+                "STD",
+                "STDEV",
+                "STDEVP",
+                "STDDEV",
+                "STDDEV_POP",
+                "STDDEV_SAMP",
+                "VAR",
+                "VARP",
+                "VAR_POP",
+                "VAR_SAMP",
+                "VARIANCE",
+                "VARIANCE_SAMP",
+            }:
+                return ColumnInfo(
+                    output_name(value_index, pivot_value, aggregate_index),
+                    DbType.DOUBLE,
+                )
+            value_column = aggregate_value_columns[aggregate_index]
+            db_type = (
+                value_column.db_type
+                if value_column is not None
+                else DbType.OBJECT
             )
+            size = value_column.size if value_column is not None else None
+            scale = (
+                value_column.decimal_places
+                if value_column is not None
+                else None
+            )
+            if value_column is not None and db_type == DbType.OBJECT:
+                sample = next(
+                    (
+                        row[value_column.ordinal]
+                        for row in base.rows
+                        if row[value_column.ordinal] is not None
+                    ),
+                    None,
+                )
+                db_type = infer_db_type(sample)
+                size = None
+                scale = None
+            return ColumnInfo(
+                output_name(value_index, pivot_value, aggregate_index),
+                db_type,
+                size,
+                scale,
+            )
+
+        infos = tuple(_column_info(column) for column in group_columns) + tuple(
+            aggregate_info(index, value, aggregate_index)
             for index, value in enumerate(source.values)
             for aggregate_index in range(len(aggregates))
         )
@@ -1623,27 +2001,46 @@ class Executor:
         group_columns = [
             column for column in base.columns if column.ordinal not in pivot_ordinals
         ]
-        value_type = pivot_columns[0].db_type if pivot_columns else DbType.STRING
+        value_types = {column.db_type for column in pivot_columns}
+        value_type = (
+            pivot_columns[0].db_type
+            if pivot_columns and len(value_types) == 1
+            else DbType.OBJECT
+        )
+        value_size = (
+            pivot_columns[0].size if len(value_types) == 1 and pivot_columns else None
+        )
+        value_scale = (
+            pivot_columns[0].decimal_places
+            if len(value_types) == 1 and pivot_columns
+            else None
+        )
         infos = (
             tuple(_column_info(column) for column in group_columns)
             + (
-                ColumnInfo(source.name_column, DbType.STRING, 255),
+                ColumnInfo(source.name_column, DbType.STRING, 255, nullable=False),
                 ColumnInfo(
                     source.value_column,
                     value_type,
-                    pivot_columns[0].size if pivot_columns else 255,
-                    pivot_columns[0].decimal_places if pivot_columns else None,
+                    value_size,
+                    value_scale,
+                    False,
                 ),
             )
         )
         rows: list[tuple[object, ...]] = []
         for row in base.rows:
             group_values = tuple(row[column.ordinal] for column in group_columns)
-            for column in pivot_columns:
+            for index, column in enumerate(pivot_columns):
                 value = row[column.ordinal]
                 if value is None and not source.include_nulls:
                     continue
-                rows.append((*group_values, column.name, value))
+                label = (
+                    source.columns[index]
+                    if index < len(source.columns)
+                    else column.name
+                )
+                rows.append((*group_values, label, value))
         return self._build_function_table(
             ast.TableFunctionSource(source.effective_name),
             infos,
@@ -1670,11 +2067,17 @@ class Executor:
                 for index, value in enumerate(parsed):
                     rows.append((index, self._json_text(value), self._json_type_code(value)))
             if source.columns:
+                root_path = (
+                    self._text(values[1])
+                    if len(values) > 1 and values[1] is not None
+                    else None
+                )
                 return self._json_table_rows(
                     source,
                     rows,
                     [column.path for column in source.columns],
                     values[0],
+                    root_path,
                 )
             return self._build_function_table(
                 source,
@@ -1687,25 +2090,13 @@ class Executor:
             )
         if name == "JSON_TABLE":
             document = values[0] if values else None
-            parsed = self._parse_json_document(document)
-            elements = self._json_root_elements(parsed, source.root_path)
-            rows = []
-            for element in elements:
-                row = []
-                for column in source.columns:
-                    value = self._json_value(element, column.path) if column.path else element
-                    row.append(self._coerce_json_column(value, column))
-                rows.append(tuple(row))
-            infos = tuple(
-                ColumnInfo(
-                    column.name,
-                    parse_sql_type(column.type_name, column.raw_args)[0],
-                    parse_sql_type(column.type_name, column.raw_args)[1],
-                    parse_sql_type(column.type_name, column.raw_args)[2],
-                )
-                for column in source.columns
+            return self._json_table_rows(
+                source,
+                [],
+                [column.path for column in source.columns],
+                document,
+                source.root_path,
             )
-            return self._build_function_table(source, infos, rows)
         if name in {"JSON_EACH", "JSONB_EACH"}:
             parsed = self._parse_json_document(values[0] if values else None)
 
@@ -1809,14 +2200,54 @@ class Executor:
                 rows,
             )
         if name == "STRING_SPLIT":
-            text = "" if not values else self._text(values[0])
-            separator = "," if len(values) < 2 else self._text(values[1])
-            rows = [(part,) for part in text.split(separator)]
-            return self._build_function_table(
-                source,
-                (ColumnInfo("value", DbType.STRING, 255),),
-                rows,
-            )
+            if (
+                self.dialect.name in {"sqlserver", "sqlazure"}
+                and len(values) >= 3
+                and self.dialect.sqlserver_year < 2022
+            ):
+                raise errors.UnsupportedFeatureError(
+                    "STRING_SPLIT enable_ordinal is not supported in "
+                    "this SQL Server version",
+                    provider=self.dialect.name,
+                    code=None,
+                )
+            if values and values[0] is None:
+                parts: list[str] = []
+            else:
+                text = "" if not values else self._text(values[0])
+                separator = "," if len(values) < 2 else self._text(values[1])
+                parts = text.split(separator)
+            ordinal_flag = False
+            if len(values) >= 3:
+                raw_flag = values[2]
+                if isinstance(raw_flag, str):
+                    raise errors.ProgrammingError(
+                        "STRING_SPLIT enable_ordinal must be numeric"
+                    )
+                try:
+                    numeric = float(raw_flag)
+                except (TypeError, ValueError):
+                    raise errors.ProgrammingError(
+                        "STRING_SPLIT enable_ordinal must be numeric"
+                    ) from None
+                if numeric not in {0.0, 1.0}:
+                    raise errors.ProgrammingError(
+                        "STRING_SPLIT enable_ordinal must be 0 or 1"
+                    )
+                ordinal_flag = numeric == 1.0
+            if ordinal_flag:
+                columns = (
+                    ColumnInfo("value", DbType.STRING, 255),
+                    ColumnInfo("ordinal", DbType.INT64),
+                )
+                rows = [
+                    (part, index + 1)
+                    for index, part in enumerate(parts)
+                ]
+            else:
+                columns = (ColumnInfo("value", DbType.STRING, 255),)
+                rows = [(part,) for part in parts]
+            return self._build_function_table(source, columns, rows)
         raise errors.ProgrammingError(f"Table function {source.name} is not supported")
 
     def _build_function_table(
@@ -1842,7 +2273,7 @@ class Executor:
             table.add_column(
                 info.name,
                 info.db_type,
-                nullable=True,
+                nullable=info.nullable,
                 size=size,
                 decimal_places=scale,
             )
@@ -1888,42 +2319,185 @@ class Executor:
             return 5 if isinstance(value, dict) else 4
         return 1
 
+    def _json_table_root_elements(
+        self, parsed: object, root_path: str | None
+    ) -> list[object]:
+        """Resolve the JSON_TABLE/OPENJSON row path into elements."""
+
+        if root_path is None:
+            return self._json_root_elements(parsed, "$")
+        text = root_path.strip()
+        strict = text.lower().startswith("strict ")
+        if text.lower().startswith(("lax ", "strict ")):
+            text = text.split(None, 1)[1]
+        if text.endswith("[*]"):
+            elements = self._json_root_elements(parsed, text)
+            if strict and not elements:
+                base_path = text[:-3]
+                if self._json_value(parsed, base_path) is None:
+                    raise errors.ProgrammingError(
+                        f"JSON_TABLE strict path {text!r} was not found",
+                        provider=self.dialect.name,
+                        code=None,
+                    )
+            return elements
+        value = self._json_value(parsed, text)
+        if strict and value is None:
+            raise errors.ProgrammingError(
+                f"JSON_TABLE strict path {text!r} was not found",
+                provider=self.dialect.name,
+                code=None,
+            )
+        return self._json_root_elements(value, "$")
+
     def _json_table_rows(
         self,
         source: ast.TableFunctionSource,
         default_rows: list[tuple[object, ...]],
         paths: Sequence[str | None],
         document: object,
+        root_path: str | None = None,
     ) -> TableMock:
         parsed = self._parse_json_document(document)
-        elements = self._json_root_elements(parsed, "$")
-        rows = []
-        for element in elements:
-            rows.append(
-                tuple(
-                    self._coerce_json_column(
-                        self._json_value(element, path) if path else element,
-                        column,
-                    )
-                    for column, path in zip(source.columns, paths)
+        if parsed is None:
+            infos = tuple(
+                self._json_table_column_info(column)
+                for column in source.columns
+            ) + tuple(
+                self._json_table_column_info(column)
+                for nested in source.nested
+                for column in nested.columns
+            )
+            return self._build_function_table(source, infos, [])
+        elements = self._json_table_root_elements(parsed, root_path)
+        rows: list[tuple[object, ...]] = []
+        for element_index, element in enumerate(elements):
+            direct_values = [
+                self._json_table_column_value(
+                    element, column, path, element_index + 1
                 )
+                for column, path in zip(source.columns, paths)
+            ]
+            if not source.nested:
+                rows.append(tuple(direct_values))
+                continue
+            branch_rows: list[list[list[object]]] = []
+            for nested in source.nested:
+                nested_elements = self._json_root_elements(
+                    element, nested.path
+                )
+                branch_rows.append(
+                    [
+                        [
+                            self._json_table_column_value(
+                                nested_element,
+                                column,
+                                column.path,
+                                nested_index + 1,
+                            )
+                            for column in nested.columns
+                        ]
+                        for nested_index, nested_element in enumerate(
+                            nested_elements
+                        )
+                    ]
+                )
+            total_nested = sum(
+                len(nested.columns) for nested in source.nested
             )
+            if not any(branch_rows):
+                rows.append(tuple(direct_values) + (None,) * total_nested)
+                continue
+            for branch_index, nested in enumerate(source.nested):
+                for branch in branch_rows[branch_index]:
+                    row = list(direct_values)
+                    for other_index, other in enumerate(source.nested):
+                        if other_index == branch_index:
+                            row.extend(branch)
+                        else:
+                            row.extend([None] * len(other.columns))
+                    rows.append(tuple(row))
         infos = tuple(
-            ColumnInfo(
-                column.name,
-                parse_sql_type(column.type_name, column.raw_args)[0],
-                parse_sql_type(column.type_name, column.raw_args)[1],
-                parse_sql_type(column.type_name, column.raw_args)[2],
-            )
+            self._json_table_column_info(column)
             for column in source.columns
+        ) + tuple(
+            self._json_table_column_info(column)
+            for nested in source.nested
+            for column in nested.columns
         )
         return self._build_function_table(source, infos, rows)
+
+    def _json_table_column_info(
+        self, column: ast.TableFunctionColumn
+    ) -> ColumnInfo:
+        if column.ordinality:
+            return ColumnInfo(column.name, DbType.INT64)
+        if column.exists:
+            return ColumnInfo(column.name, DbType.INT32)
+        db_type, size, scale = parse_sql_type(
+            column.type_name, column.raw_args
+        )
+        return ColumnInfo(column.name, db_type, size, scale)
+
+    def _json_table_column_value(
+        self,
+        element: object,
+        column: ast.TableFunctionColumn,
+        path: str | None,
+        ordinal: int,
+    ) -> object:
+        if column.ordinality:
+            return ordinal
+        if column.exists:
+            value = self._json_value(element, path or column.path)
+            return 1 if value is not None else 0
+        strict = path is not None and path.strip().lower().startswith("strict ")
+        clean_path = (
+            path.strip()[7:].lstrip() if strict and path is not None else path
+        )
+        value = (
+            self._json_value(element, clean_path) if clean_path else element
+        )
+        if strict and value is None:
+            raise errors.ProgrammingError(
+                f"OPENJSON strict path for column "
+                f"'{column.name}' was not found"
+            )
+        if value is None and column.error_on_empty:
+            raise errors.ProgrammingError(
+                f"JSON_TABLE column '{column.name}' is empty",
+                provider=self.dialect.name,
+                code=None,
+            )
+        if value is None and column.default is not None:
+            return self._coerce_json_column(column.default, column)
+        if column.as_json:
+            return self._coerce_json_column(value, column)
+        try:
+            if isinstance(value, (dict, list)):
+                raise TypeError("JSON object is not scalar")
+            db_type, _, _ = parse_sql_type(column.type_name, column.raw_args)
+            return convert_value(value, db_type)
+        except (ValueError, TypeError, ArithmeticError):
+            if column.default_error is not None:
+                return self._coerce_json_column(column.default_error, column)
+            if column.error_on_error:
+                raise errors.ProgrammingError(
+                    f"JSON_TABLE column '{column.name}' is not scalar",
+                    provider=self.dialect.name,
+                    code=None,
+                )
+            if isinstance(value, (dict, list)):
+                return None
+            return value
 
     @staticmethod
     def _json_root_elements(document: object, path: str | None) -> list[object]:
         if path is None:
             return document if isinstance(document, list) else [document]
         text = path.strip()
+        if text.lower().startswith(("lax ", "strict ")):
+            text = text.split(None, 1)[1]
         if text.startswith("$"):
             text = text[1:]
         text = text.replace("[*]", "")
@@ -1941,33 +2515,58 @@ class Executor:
         if path is None:
             return document
         text = path.strip()
+        if text.lower().startswith(("lax ", "strict ")):
+            text = text.split(None, 1)[1]
         if text.startswith("$"):
             text = text[1:]
-        text = text.lstrip(".")
-        value = document
-        index = 0
-        token = ""
         parts: list[object] = []
+        index = 0
         while index < len(text):
             char = text[index]
             if char == ".":
-                if token:
-                    parts.append(token)
-                    token = ""
-            elif char == "[":
-                if token:
-                    parts.append(token)
-                    token = ""
-                end = text.find("]", index)
+                index += 1
+                continue
+            if char == "[":
+                end = text.find("]", index + 1)
                 if end < 0:
                     return None
-                parts.append(int(text[index + 1:end]))
-                index = end
-            else:
-                token += char
-            index += 1
-        if token:
-            parts.append(token)
+                raw = text[index + 1:end].strip()
+                if (
+                    len(raw) >= 2
+                    and raw[0] in {"'", '"'}
+                    and raw[-1] == raw[0]
+                ):
+                    parts.append(raw[1:-1])
+                else:
+                    try:
+                        parts.append(int(raw))
+                    except ValueError:
+                        return None
+                index = end + 1
+                continue
+            if char in {"'", '"'}:
+                quote = char
+                index += 1
+                buffer: list[str] = []
+                while index < len(text):
+                    if text[index] == quote:
+                        if index + 1 < len(text) and text[index + 1] == quote:
+                            buffer.append(quote)
+                            index += 2
+                            continue
+                        index += 1
+                        break
+                    buffer.append(text[index])
+                    index += 1
+                parts.append("".join(buffer))
+                continue
+            start = index
+            while index < len(text) and text[index] not in ".[":
+                index += 1
+            token = text[start:index].strip()
+            if token:
+                parts.append(token)
+        value = document
         for part in parts:
             if isinstance(part, int):
                 if not isinstance(value, list) or not 0 <= part < len(value):
@@ -1980,9 +2579,13 @@ class Executor:
         return value
 
     def _coerce_json_column(self, value: object, column: ast.TableFunctionColumn) -> object:
-        db_type, _, _ = parse_sql_type(column.type_name, column.raw_args)
         if value is None:
             return None
+        if column.as_json:
+            if isinstance(value, str):
+                return value
+            return self._json_compact(value)
+        db_type, _, _ = parse_sql_type(column.type_name, column.raw_args)
         try:
             return convert_value(value, db_type)
         except (ValueError, TypeError, ArithmeticError):
@@ -2003,12 +2606,19 @@ class Executor:
             temporary = self.temp_schema.try_get_table(name)
             if temporary is not None:
                 return temporary
+        if self.global_temp_schema is not None and schema is None:
+            temporary = self.global_temp_schema.try_get_table(name)
+            if temporary is not None:
+                return temporary
         if schema is None and key == "dual" and self.dialect.name == "oracle":
             dual = TableMock(self.database.get_schema(None), "DUAL")
             dual.add_column("DUMMY", DbType.STRING, size=1)
             dual.insert(("X",))
             return dual
-        if schema is None and key == "rdb$database" and self.dialect.name == "firebird":
+        if schema is None and key == "rdb$database" and self.dialect.name in {
+            "firebird",
+            "auto",
+        }:
             pseudo = TableMock(self.database.get_schema(None), "RDB$DATABASE")
             pseudo.insert(())
             return pseudo
@@ -2192,6 +2802,10 @@ class Executor:
             temporary = self.temp_schema.try_get_table(name)
             if temporary is not None:
                 return temporary
+        if self.global_temp_schema is not None and schema is None:
+            temporary = self.global_temp_schema.try_get_table(name)
+            if temporary is not None:
+                return temporary
         return self.database.get_table(name, schema=schema)
 
     def _materialize_view(
@@ -2248,13 +2862,38 @@ class Executor:
                     "ROWCOUNT",
                     "@@IDENTITY",
                     "IDENTITY",
+                    "@@TEXTSIZE",
+                    "TEXTSIZE",
+                    "@@DATEFIRST",
+                    "@@SPID",
+                    "@@MAX_PRECISION",
                     "SQLERRM",
                     "CURRENT_ROLE",
                     "CURRENT_USER",
+                    "SESSION_USER",
+                    "SYSTEM_USER",
+                    "USER",
                     "CURRENT_CATALOG",
                     "CURRENT_DATABASE",
                     "CURRENT_SCHEMA",
                     "DBTIMEZONE",
+                    "SYSTEMDATE",
+                    "SYSTIMESTAMP",
+                    "TODAY",
+                    "TOMORROW",
+                    "YESTERDAY",
+                    "NOW",
+                    "CURRENT_CONNECTION",
+                    "CURRENT_TRANSACTION",
+                    "SESSION_ID",
+                    "TRANSACTION_ID",
+                    "SQLSTATE",
+                    "SQLCODE",
+                    "GDSCODE",
+                    "RESETTING",
+                    "INSERTING",
+                    "UPDATING",
+                    "DELETING",
                 }
                 or (
                     item.expr.qualifier is not None
@@ -2491,6 +3130,7 @@ class Executor:
 
         inserted: list[tuple[object, ...]] = []
         updated: list[tuple[object, ...]] = []
+        affected: list[tuple[object, ...]] = []
         changed_updates = 0
         snapshot = tuple(table.rows)
         next_identity = table.next_identity
@@ -2504,6 +3144,7 @@ class Executor:
             if outcome is None:
                 continue
             row, was_update, changed = outcome
+            affected.append(row)
             if was_update:
                 updated.append(row)
                 if changed:
@@ -2520,7 +3161,7 @@ class Executor:
             table._rows = list(snapshot)
             table.next_identity = next_identity
             raise
-        rows_for_returning = inserted + updated
+        rows_for_returning = affected
         columns, returned = self._project_returning(statement.returning, table, rows_for_returning)
         if (
             self.dialect.name in {"mysql", "mariadb"}
@@ -2895,7 +3536,12 @@ class Executor:
 
         procedure = self.database.get_procedure(name)
         if hasattr(procedure, "required_in"):
-            result = execute_definition(procedure, arguments, provider=self.dialect.name)
+            result = execute_definition(
+                procedure,
+                arguments,
+                provider=self.dialect.name,
+                dialect=self.dialect,
+            )
             if getattr(procedure, "body_sql", ""):
                 all_parameters = (
                     tuple(procedure.required_in)
@@ -3190,7 +3836,13 @@ class Executor:
     # --- DDL -------------------------------------------------------------
 
     def execute_create_table(self, statement: ast.CreateTableStatement) -> ResultSet:
-        if statement.temporary and self.temp_schema is not None:
+        if (
+            statement.temporary
+            and statement.source.name.startswith("##")
+            and self.global_temp_schema is not None
+        ):
+            schema = self.global_temp_schema
+        elif statement.temporary and self.temp_schema is not None:
             schema = self.temp_schema
         else:
             schema = self.database.get_schema(statement.source.schema)
@@ -3289,7 +3941,16 @@ class Executor:
         return ResultSet(rowcount=0)
 
     def execute_drop_table(self, statement: ast.DropTableStatement) -> ResultSet:
-        if statement.temporary and self.temp_schema is not None:
+        if (
+            statement.source.name.startswith("##")
+            and self.global_temp_schema is not None
+            and self.global_temp_schema.try_get_table(statement.source.name)
+            is not None
+        ):
+            self.global_temp_schema.drop_table(
+                statement.source.name, if_exists=statement.if_exists
+            )
+        elif statement.temporary and self.temp_schema is not None:
             self.temp_schema.drop_table(statement.source.name, if_exists=statement.if_exists)
         elif self.temp_schema is not None and self.temp_schema.try_get_table(statement.source.name) is not None:
             self.temp_schema.drop_table(statement.source.name, if_exists=statement.if_exists)
@@ -3476,6 +4137,7 @@ class Executor:
             start=statement.start,
             increment=statement.increment,
             if_not_exists=statement.if_not_exists,
+            owned_by=statement.owned_by,
         )
         return ResultSet(rowcount=0)
 
@@ -3501,7 +4163,13 @@ class Executor:
         table = self._table_for_write(statement.source.name, statement.source.schema)
         if statement.if_not_exists and table.try_get_index(statement.name) is not None:
             return ResultSet(rowcount=0)
-        table.add_index(statement.name, statement.columns, unique=statement.unique, expressions=statement.expressions)
+        table.add_index(
+            statement.name,
+            statement.columns,
+            unique=statement.unique,
+            expressions=statement.expressions,
+            include_columns=statement.include_columns,
+        )
         self._validate_functional_unique(table)
         return ResultSet(rowcount=0)
 
@@ -3536,10 +4204,21 @@ class Executor:
             )
             table.drop_index(statement.name, if_exists=statement.if_exists)
             return ResultSet(rowcount=0)
-        for table in self.database.iter_tables():
-            if table.try_get_index(statement.name) is not None:
-                table.drop_index(statement.name)
-                return ResultSet(rowcount=0)
+        matches = [
+            table
+            for table in self.database.iter_tables()
+            if table.try_get_index(statement.name) is not None
+        ]
+        if len(matches) > 1:
+            raise errors.ProgrammingError(
+                f"O indice '{statement.name}' existe em mais de uma tabela; "
+                "informe ON <tabela>.",
+                provider=self.dialect.name,
+                code=None,
+            )
+        if len(matches) == 1:
+            matches[0].drop_index(statement.name)
+            return ResultSet(rowcount=0)
         if statement.if_exists:
             return ResultSet(rowcount=0)
         raise errors.ProgrammingError(
@@ -3569,7 +4248,13 @@ class Executor:
             if parameter.default is None
         )
         optional_in = tuple(
-            ProcedureParameter(parameter.name, str)
+            ProcedureParameter(
+                parameter.name,
+                str,
+                parameter.default.value
+                if isinstance(parameter.default, ast.Literal)
+                else None,
+            )
             for parameter in statement.parameters
             if parameter.default is not None
         )
@@ -3599,6 +4284,28 @@ class Executor:
         return ResultSet(rowcount=0)
 
     def execute_create_function(self, statement: ast.CreateFunctionStatement) -> ResultSet:
+        if self.dialect.name in {"sqlserver", "sqlazure"}:
+            if statement.or_replace and not statement.or_alter:
+                raise errors.UnsupportedFeatureError(
+                    "CREATE OR REPLACE FUNCTION is not supported by "
+                    "SQL Server; use CREATE OR ALTER FUNCTION",
+                    provider=self.dialect.name,
+                    code=None,
+                )
+        if self.dialect.name == "firebird":
+            if self.dialect.version_tuple < (3, 0):
+                raise errors.UnsupportedFeatureError(
+                    "CREATE FUNCTION requires Firebird 3.0",
+                    provider=self.dialect.name,
+                    code=None,
+                )
+            if statement.or_replace and not statement.or_alter:
+                raise errors.UnsupportedFeatureError(
+                    "CREATE OR REPLACE FUNCTION is not supported by Firebird; "
+                    "use CREATE OR ALTER FUNCTION",
+                    provider=self.dialect.name,
+                    code=None,
+                )
         existing = self.database.try_get_function(statement.name)
         if existing is not None and not statement.or_replace:
             raise errors.ProgrammingError(
@@ -3713,6 +4420,7 @@ class Executor:
             self._trigger_new,
             self._trigger_old_table,
             self._trigger_new_table,
+            self._trigger_event,
         )
         self._trigger_table = table
         self._trigger_old = old_row
@@ -3723,6 +4431,7 @@ class Executor:
         self._trigger_new_table = (
             None if new_row is None else self._make_trigger_table("NEW", table, new_row)
         )
+        self._trigger_event = event.upper()
         self._trigger_depth += 1
         try:
             for trigger in triggers:
@@ -3743,6 +4452,7 @@ class Executor:
                 self._trigger_new,
                 self._trigger_old_table,
                 self._trigger_new_table,
+                self._trigger_event,
             ) = previous
 
     def execute_drop_sequence(self, statement: ast.DropSequenceStatement) -> ResultSet:
@@ -3750,10 +4460,16 @@ class Executor:
         return ResultSet(rowcount=0)
 
     def execute_alter_sequence(self, statement: ast.AlterSequenceStatement) -> ResultSet:
+        if statement.set_current:
+            sequence = self.database.get_sequence(statement.name)
+            sequence.current = statement.restart
+            sequence.is_called = True
+            return ResultSet(rowcount=0)
         self.database.alter_sequence(
             statement.name,
             restart=statement.restart,
             increment=statement.increment,
+            owned_by=statement.owned_by,
         )
         return ResultSet(rowcount=0)
 
@@ -3828,6 +4544,15 @@ class Executor:
         """Evaluate one expression against a row or group context."""
 
         if isinstance(expr, ast.Literal):
+            if (
+                self.dialect.name == "firebird"
+                and isinstance(expr.value, str)
+                and expr.value.upper()
+                in {"TODAY", "TOMORROW", "YESTERDAY", "NOW"}
+            ):
+                return self.evaluate(
+                    ast.ColumnRef(expr.value.upper()), context, aliases=aliases
+                )
             return expr.value
         if isinstance(expr, ast.DefaultValue):
             raise errors.ProgrammingError("DEFAULT is only valid inside INSERT values")
@@ -3844,6 +4569,54 @@ class Executor:
             return result.rows[0][0]
         if isinstance(expr, ast.ExistsExpr):
             return bool(self._execute_subquery(expr.select, context).rows)
+        if isinstance(expr, ast.MemberOf):
+            value = self.evaluate(expr.operand, context, aliases=aliases)
+            array = self.evaluate(expr.array, context, aliases=aliases)
+            if value is None or array is None:
+                return None
+            parsed = self._parse_json_document(array)
+            if not isinstance(parsed, list):
+                return 0
+            return 1 if any(
+                self.values_equal(value, candidate) for candidate in parsed
+            ) else 0
+        if isinstance(expr, ast.AnyAllSubquery):
+            value = self.evaluate(expr.operand, context, aliases=aliases)
+            result = self._execute_subquery(expr.select, context)
+            any_true = False
+            any_false = False
+            has_null = value is None
+            for row in result.rows:
+                candidate = row[0]
+                if value is None or candidate is None:
+                    has_null = True
+                    continue
+                if expr.operator in {"=", "<>", "!="}:
+                    equal = self.values_equal(value, candidate)
+                    outcome = equal if expr.operator == "=" else not equal
+                else:
+                    comparison = self._compare(value, candidate)
+                    outcome = {
+                        "<": comparison < 0,
+                        "<=": comparison <= 0,
+                        ">": comparison > 0,
+                        ">=": comparison >= 0,
+                    }[expr.operator]
+                if outcome:
+                    any_true = True
+                else:
+                    any_false = True
+            if expr.quantifier == "ANY":
+                if any_true:
+                    return True
+                if has_null:
+                    return None
+                return False
+            if any_false:
+                return False
+            if has_null:
+                return None
+            return True
         if isinstance(expr, ast.InSubquery):
             value = self.evaluate(expr.operand, context, aliases=aliases)
             result = self._execute_subquery(expr.select, context)
@@ -3864,19 +4637,99 @@ class Executor:
         if isinstance(expr, ast.ColumnRef):
             if expr.name.upper() in {"@@ROWCOUNT", "ROWCOUNT"}:
                 return self.last_rowcount
+            if expr.name.upper() in {"@@TEXTSIZE", "TEXTSIZE"}:
+                return -1
+            if expr.name.upper() == "@@DATEFIRST":
+                return 7
+            if expr.name.upper() == "@@SPID":
+                return 1
+            if expr.name.upper() == "@@MAX_PRECISION":
+                return 38
+            if expr.name.upper() in {"SYSTEMDATE", "SYSTIMESTAMP"}:
+                return self._temporal_now().replace(microsecond=0)
+            if expr.name.upper() in {"USER", "SESSION_USER", "SYSTEM_USER"}:
+                if self.dynamic_user is not None:
+                    return self.dynamic_user
+                return self._evaluate_function(
+                    ast.FunctionCall(expr.name.upper(), ()),
+                    context,
+                    aliases,
+                )
             if expr.name.upper() in {"@@IDENTITY", "IDENTITY"}:
                 return self.last_insert_id
             if expr.name.upper() == "SQLERRM":
                 return self.procedure_error_message
+            if self.dialect.name == "firebird" and expr.qualifier is None:
+                firebird_name = expr.name.upper()
+                if firebird_name in {
+                    "TODAY",
+                    "TOMORROW",
+                    "YESTERDAY",
+                    "NOW",
+                    "CURRENT_CONNECTION",
+                    "CURRENT_TRANSACTION",
+                    "SESSION_ID",
+                    "TRANSACTION_ID",
+                    "CURRENT_DATABASE",
+                    "CURRENT_CATALOG",
+                    "SQLSTATE",
+                    "SQLCODE",
+                    "GDSCODE",
+                    "RESETTING",
+                    "INSERTING",
+                    "UPDATING",
+                    "DELETING",
+                }:
+                    try:
+                        return context.resolve_column(None, expr.name)[0]
+                    except errors.UnknownColumnError:
+                        pass
+                if firebird_name in {"TODAY", "TOMORROW", "YESTERDAY"}:
+                    current = self._temporal_now().date()
+                    offset = {"TODAY": 0, "TOMORROW": 1, "YESTERDAY": -1}[
+                        firebird_name
+                    ]
+                    return current + timedelta(days=offset)
+                if firebird_name == "NOW":
+                    return self._temporal_now()
+                if firebird_name in {
+                    "CURRENT_CONNECTION",
+                    "CURRENT_TRANSACTION",
+                    "SESSION_ID",
+                    "TRANSACTION_ID",
+                }:
+                    return 1
+                if firebird_name in {"CURRENT_DATABASE", "CURRENT_CATALOG"}:
+                    return self.dialect.default_schema
+                if firebird_name == "SQLSTATE":
+                    return "00000"
+                if firebird_name in {"SQLCODE", "GDSCODE"}:
+                    return 0
+                if firebird_name == "RESETTING":
+                    return False
+                if firebird_name in {"INSERTING", "UPDATING", "DELETING"}:
+                    expected = {
+                        "INSERTING": "INSERT",
+                        "UPDATING": "UPDATE",
+                        "DELETING": "DELETE",
+                    }[firebird_name]
+                    return (
+                        self._trigger_depth > 0
+                        and self._trigger_event == expected
+                    )
             if expr.qualifier is None:
                 key = expr.name.upper()
                 if key == "CURRENT_ROLE":
+                    if self.dynamic_role is not None:
+                        return self.dynamic_role
                     if self.dialect.name == "firebird":
                         return "NONE"
                     if self.dialect.name == "postgresql":
                         return "user_postgres"
                     return "dbo" if self.dialect.name in {"sqlserver", "sqlazure"} else "root"
                 if key == "CURRENT_USER":
+                    if self.dynamic_user is not None:
+                        return self.dynamic_user
                     if self.dialect.name == "firebird":
                         return "SYSDBA"
                     if self.dialect.name == "postgresql":
@@ -3933,7 +4786,7 @@ class Executor:
             escape = (
                 self.evaluate(expr.escape, context, aliases=aliases)
                 if expr.escape is not None
-                else None
+                else self.dialect.like_default_escape
             )
             if value is None or pattern is None:
                 return None
@@ -3941,11 +4794,16 @@ class Executor:
                 raise errors.ProgrammingError(
                     "LIKE ESCAPE expression must evaluate to a single character."
                 )
+            case_insensitive = (
+                expr.case_insensitive
+                if expr.case_insensitive is not None
+                else self.dialect.like_case_insensitive
+            )
             result = like_match(
                 value,
                 pattern,
                 escape=escape,
-                case_insensitive=self.dialect.like_case_insensitive,
+                case_insensitive=case_insensitive,
             )
             return not result if expr.negated else result
         if isinstance(expr, ast.Between):
@@ -3972,6 +4830,9 @@ class Executor:
             return self._evaluate_cast(expr, context, aliases)
         if isinstance(expr, ast.WindowFunctionCall):
             return self._evaluate_window(expr)
+        if isinstance(expr, ast.MatchAgainst):
+            return self._evaluate_match_against(expr, context, aliases)
+
         if isinstance(expr, ast.FunctionCall):
             if _is_aggregate_name(expr.name):
                 if not isinstance(context, GroupScope):
@@ -3985,15 +4846,32 @@ class Executor:
                         if truthy(self.evaluate(expr.filter, scope))
                     )
                     return GroupScope(self, filtered).aggregate(
-                        expr.name, expr.args, expr.distinct
+                        expr.name,
+                        expr.args,
+                        expr.distinct,
+                        expr.within_order_by,
                     )
-                return context.aggregate(expr.name, expr.args, expr.distinct)
+                return context.aggregate(
+                    expr.name,
+                    expr.args,
+                    expr.distinct,
+                    expr.within_order_by,
+                )
             return self._evaluate_function(expr, context, aliases)
         raise errors.ProgrammingError(f"Expressão não suportada: {type(expr).__name__}")
 
     def _evaluate_window(self, expr: ast.WindowFunctionCall) -> object:
         """Evaluate one window function for the current source row."""
 
+        if (
+            self.dialect.name in {"sqlserver", "sqlazure"}
+            and self.dialect.sqlserver_year < 2012
+        ):
+            raise errors.UnsupportedFeatureError(
+                "Window functions are not supported in this SQL Server version",
+                provider=self.dialect.name,
+                code=None,
+            )
         if self._window_scopes is None:
             raise errors.ProgrammingError("Window function used outside a SELECT query")
         cache_key = (id(expr), self._current_row_index)
@@ -4082,7 +4960,9 @@ class Executor:
                 else:
                     result = None
         elif name in {"FIRST_VALUE", "LAST_VALUE", "NTH_VALUE"}:
-            start, end = self._window_frame(expr.spec, position, count)
+            start, end = self._window_frame(
+                expr.spec, position, count, partition
+            )
             frame = partition[start:end + 1]
             if name == "FIRST_VALUE":
                 target = frame[0] if frame else None
@@ -4101,7 +4981,9 @@ class Executor:
                 target = frame[index] if 0 <= index < len(frame) else None
             result = None if target is None else self.evaluate(expr.args[0], target)
         elif name in {"COUNT", "COUNT_BIG", "SUM", "AVG", "MIN", "MAX"}:
-            start, end = self._window_frame(expr.spec, position, count)
+            start, end = self._window_frame(
+                expr.spec, position, count, partition
+            )
             frame = partition[start:end + 1]
             if name in {"COUNT", "COUNT_BIG"} and len(expr.args) == 1 and isinstance(expr.args[0], ast.Star):
                 result = len(frame)
@@ -4155,10 +5037,38 @@ class Executor:
                 return comparison
         return 0
 
-    def _window_frame(self, spec: ast.WindowSpec, position: int, count: int) -> tuple[int, int]:
+    def _window_frame(
+        self,
+        spec: ast.WindowSpec,
+        position: int,
+        count: int,
+        partition: Sequence[Scope] | None = None,
+    ) -> tuple[int, int]:
+        def peer_end(pos: int) -> int:
+            if partition is None or not spec.order_by:
+                return pos
+            last = pos
+            current = partition[pos]
+            while last + 1 < count:
+                following = partition[last + 1]
+                if all(
+                    self.values_equal(
+                        self.evaluate(item.expr, current),
+                        self.evaluate(item.expr, following),
+                    )
+                    for item in spec.order_by
+                ):
+                    last += 1
+                else:
+                    break
+            return last
+
         if not spec.frame:
-            return (0, position) if spec.order_by else (0, count - 1)
+            if not spec.order_by:
+                return 0, count - 1
+            return 0, peer_end(position)
         text = spec.frame.upper()
+        is_range = text.split()[0] == "RANGE" if text.split() else False
         start = 0
         end = position
 
@@ -4183,6 +5093,8 @@ class Executor:
             before, _, after = text.partition("BETWEEN")[2].partition(" AND ")
             start = parse_bound(before.split(), start)
             end = parse_bound(after.split(), end)
+            if is_range and after.split()[:1] == ["CURRENT"]:
+                end = peer_end(position)
         elif "PRECEDING" in text or "FOLLOWING" in text:
             start = parse_bound(text.split(), start)
             end = position
@@ -4341,14 +5253,43 @@ class Executor:
         context: Scope | GroupScope,
         aliases: Mapping[str, object] | None,
     ) -> object:
+        if (
+            self.dialect.name in {"sqlserver", "sqlazure"}
+            and expr.source in {"PARSE", "TRY_PARSE", "TRY_CONVERT"}
+            and self.dialect.sqlserver_year < 2012
+        ):
+            raise errors.UnsupportedFeatureError(
+                f"{expr.source} is not supported in this SQL Server version",
+                provider=self.dialect.name,
+                code=None,
+            )
         value = self.evaluate(expr.operand, context, aliases=aliases)
-        db_type, _size, _scale = parse_sql_type(expr.type_name, expr.raw_args)
+        if expr.source == "BINARY":
+            if value is None:
+                return None
+            if isinstance(value, str):
+                return value.encode("utf-8")
+            if isinstance(value, (bytes, bytearray)):
+                return bytes(value)
+            return str(value).encode("utf-8")
         if value is None:
             return None
+        if expr.is_array:
+            if isinstance(value, list):
+                return value
+            if isinstance(value, str):
+                try:
+                    parsed = json.loads(value)
+                except (TypeError, ValueError):
+                    parsed = None
+                if isinstance(parsed, list):
+                    return parsed
+            return [value]
         if expr.type_name.strip().endswith("[]"):
             if isinstance(value, list):
                 return value
             return provider_functions.parse_text_array(value)
+        db_type, _size, _scale = parse_sql_type(expr.type_name, expr.raw_args)
         try:
             return convert_value(value, db_type)
         except (ValueError, TypeError, ArithmeticError):
@@ -4783,6 +5724,56 @@ class Executor:
             return datetime.now(timezone.utc).replace(tzinfo=None)
         return datetime.now()
 
+    def _evaluate_match_against(
+        self,
+        expr: ast.MatchAgainst,
+        context: Scope | GroupScope,
+        aliases: Mapping[str, object] | None,
+    ) -> int:
+        """Return a MySQL-style full-text score for MATCH ... AGAINST."""
+
+        fields = []
+        for column in expr.columns:
+            value = self.evaluate(column, context, aliases=aliases)
+            if value is not None:
+                fields.append(self._text(value).casefold())
+        query = self.evaluate(expr.query, context, aliases=aliases)
+        if query is None:
+            return 0
+        text = " ".join(fields)
+        terms = [term for term in self._text(query).split() if term]
+        if not terms:
+            return 0
+        required: list[tuple[str, int]] = []
+        prohibited: list[tuple[str, int]] = []
+        positive: list[tuple[str, int]] = []
+        for raw in terms:
+            sign = ""
+            term = raw
+            if expr.boolean_mode and raw[0] in "+-":
+                sign = raw[0]
+                term = raw[1:]
+            term = term.strip("\"'")
+            if not term:
+                continue
+            count = len(
+                re.findall(
+                    rf"(?<!\w){re.escape(term.casefold())}(?!\w)",
+                    text,
+                )
+            )
+            if sign == "+":
+                required.append((term, count))
+            elif sign == "-":
+                prohibited.append((term, count))
+            else:
+                positive.append((term, count))
+        if any(count == 0 for _, count in required):
+            return 0
+        if any(count > 0 for _, count in prohibited):
+            return 0
+        return sum(count for _, count in required + positive)
+
     def _evaluate_function(
         self,
         expr: ast.FunctionCall,
@@ -4792,6 +5783,157 @@ class Executor:
         name = expr.name.upper()
         args = expr.args
 
+        if self.dialect.name == "mysql":
+            version = self.dialect.version_tuple
+            if name == "JSON_APPEND" and not (
+                version >= (5, 6) and version < (8, 0)
+            ):
+                raise errors.UnsupportedFeatureError(
+                    "JSON_APPEND is not supported in this MySQL version",
+                    provider=self.dialect.name,
+                    code=None,
+                )
+            if name in {
+                "JSON_ARRAY_APPEND",
+                "JSON_ARRAY_INSERT",
+                "JSON_MERGE",
+                "JSON_MERGE_PRESERVE",
+                "JSON_MERGE_PATCH",
+                "JSON_OBJECTAGG",
+            } and version < (5, 6):
+                raise errors.UnsupportedFeatureError(
+                    f"{name} is not supported in this MySQL version",
+                    provider=self.dialect.name,
+                    code=None,
+                )
+            if name == "JSON_OVERLAPS" and version < (8, 0):
+                raise errors.UnsupportedFeatureError(
+                    "JSON_OVERLAPS is not supported in this MySQL version",
+                    provider=self.dialect.name,
+                    code=None,
+                )
+            if name == "JSON_STORAGE_SIZE" and version < (8, 0):
+                raise errors.UnsupportedFeatureError(
+                    "JSON_STORAGE_SIZE is not supported in this MySQL version",
+                    provider=self.dialect.name,
+                    code=None,
+                )
+            if name == "RANDOM_BYTES" and version < (5, 6):
+                raise errors.UnsupportedFeatureError(
+                    "RANDOM_BYTES is not supported in this MySQL version",
+                    provider=self.dialect.name,
+                    code=None,
+                )
+            if name in {"FROM_BASE64", "TO_BASE64"} and version < (5, 6):
+                raise errors.UnsupportedFeatureError(
+                    f"{name} is not supported in this MySQL version",
+                    provider=self.dialect.name,
+                    code=None,
+                )
+            if name in {"INET6_ATON", "INET6_NTOA"} and (
+                version < (5, 6) or version >= (8, 4)
+            ):
+                raise errors.UnsupportedFeatureError(
+                    f"{name} is not supported in this MySQL version",
+                    provider=self.dialect.name,
+                    code=None,
+                )
+            if name in {"UUID_TO_BIN", "BIN_TO_UUID"} and version < (8, 0):
+                raise errors.UnsupportedFeatureError(
+                    f"{name} is not supported in this MySQL version",
+                    provider=self.dialect.name,
+                    code=None,
+                )
+            if name in {
+                "REGEXP_INSTR",
+                "REGEXP_LIKE",
+                "REGEXP_REPLACE",
+                "REGEXP_SUBSTR",
+                "FORMAT_BYTES",
+                "FORMAT_PICO_TIME",
+                "GROUPING",
+            } and version < (8, 0):
+                raise errors.UnsupportedFeatureError(
+                    f"{name} is not supported in this MySQL version",
+                    provider=self.dialect.name,
+                    code=None,
+                )
+        if self.dialect.name in {"sqlserver", "sqlazure"}:
+            if name in {"NEXTVAL", "CURRVAL", "SETVAL", "LASTVAL"}:
+                raise errors.UnsupportedFeatureError(
+                    f"{name} is not supported by SQL Server; "
+                    "use NEXT VALUE FOR",
+                    provider=self.dialect.name,
+                    code=None,
+                )
+            if name == "FOUND_ROWS":
+                raise errors.UnsupportedFeatureError(
+                    "FOUND_ROWS is not supported in SQL Server; "
+                    "use ROWCOUNT() or @@ROWCOUNT",
+                    provider=self.dialect.name,
+                    code=None,
+                )
+            version = self.dialect.sqlserver_year
+            if (
+                name in {"ISJSON", "JSON_MODIFY", "JSON_QUERY", "JSON_VALUE"}
+                and version < 2016
+            ):
+                raise errors.UnsupportedFeatureError(
+                    f"{name} is not supported in this SQL Server version",
+                    provider=self.dialect.name,
+                    code=None,
+                )
+            sqlserver_min_versions = {
+                "APPROX_COUNT_DISTINCT": 2019,
+                "STRING_AGG": 2017,
+                "TRANSLATE": 2017,
+                "STRING_ESCAPE": 2016,
+                "COMPRESS": 2016,
+                "DECOMPRESS": 2016,
+                "DATEDIFF_BIG": 2016,
+                "SESSION_CONTEXT": 2016,
+                "DATETRUNC": 2022,
+                "FORMAT": 2012,
+                "PARSE": 2012,
+                "TRY_PARSE": 2012,
+                "TRY_CONVERT": 2012,
+                "EOMONTH": 2012,
+                "DATEFROMPARTS": 2012,
+                "TIMEFROMPARTS": 2012,
+                "DATETIMEFROMPARTS": 2012,
+                "SMALLDATETIMEFROMPARTS": 2012,
+                "DATETIME2FROMPARTS": 2012,
+                "DATETIMEOFFSETFROMPARTS": 2012,
+            }
+            minimum = sqlserver_min_versions.get(name)
+            if minimum is not None and version < minimum:
+                raise errors.UnsupportedFeatureError(
+                    f"{name} is not supported in this SQL Server version",
+                    provider=self.dialect.name,
+                    code=None,
+                )
+        if name in {"GEN_ID", "GENID"} and len(args) == 2:
+            if isinstance(args[0], ast.ColumnRef) and args[0].qualifier is None:
+                sequence_name = args[0].name
+            else:
+                sequence_name = self._text(
+                    self.evaluate(args[0], context, aliases=aliases)
+                )
+            sequence = self.database.get_sequence(sequence_name)
+            step = int(self.evaluate(args[1], context, aliases=aliases))
+            base = (
+                sequence.current
+                if sequence.is_called
+                else (sequence.start - sequence.increment)
+            )
+            result = sequence.set_value((base or 0) + step, True)
+            self.last_sequence_value = result
+            return result
+        if name == "DEFAULT" and len(args) == 1 and isinstance(args[0], ast.ColumnRef):
+            _, column = context.resolve_column(
+                args[0].qualifier, args[0].name
+            )
+            return column.default
         if name == "VALUES" and len(args) == 1 and isinstance(args[0], ast.ColumnRef):
             return context.resolve("excluded", args[0].name)
         if name == "MATCH":
@@ -4801,6 +5943,12 @@ class Executor:
             return self.last_found_rows
         if name in {"ROWCOUNT", "ROWCOUNT_BIG", "ROW_COUNT", "CHANGES"} and not args:
             return self.last_rowcount
+        if name == "LAST_INSERT_ID":
+            if not args:
+                return self.last_insert_id or 0
+            value = int(self.evaluate(args[0], context, aliases=aliases))
+            self.last_insert_id = value
+            return value
         if name == "CURRENT_QUERY" and not args:
             return self.current_query_text
         if name in {"SQLERRM", "RDB$ERROR"} and not args:
@@ -4848,6 +5996,12 @@ class Executor:
             right = self.evaluate(args[1], context, aliases=aliases)
             return None if self.values_equal(left, right) else left
         if name in {"IF", "IIF"} and len(args) == 3:
+            if name == "IIF" and self.dialect.name == "db2":
+                raise errors.UnsupportedFeatureError(
+                    "IIF is not supported by DB2",
+                    provider=self.dialect.name,
+                    code=None,
+                )
             condition = self.evaluate(args[0], context, aliases=aliases)
             branch = args[1] if truthy(condition) else args[2]
             return self.evaluate(branch, context, aliases=aliases)
@@ -4885,6 +6039,8 @@ class Executor:
         }:
             return self._temporal_now().replace(microsecond=0)
         if name in {"CURRENT_USER", "SESSION_USER", "SYSTEM_USER", "USER"}:
+            if name != "SYSTEM_USER" and self.dynamic_user is not None:
+                return self.dynamic_user
             if self.dialect.name == "firebird":
                 return "SYSDBA"
             if self.dialect.name == "postgresql":
@@ -4990,6 +6146,16 @@ class Executor:
         if name == "IDENT_CURRENT" and len(args) == 1:
             table_name = self._text(self.evaluate(args[0], context, aliases=aliases))
             return self.database.get_table(table_name).last_insert_id
+        if name == "OPENJSON" and len(args) == 1 and self.dialect.name == "auto":
+            document = self.evaluate(args[0], context, aliases=aliases)
+            if document is None:
+                return None
+            parsed = self._json_document(document)
+            if isinstance(parsed, (dict, list)):
+                return json.dumps(
+                    parsed, ensure_ascii=False, separators=(",", ":")
+                )
+            return self._text(document)
         if name == "JSON_OBJECT":
             values = [self.evaluate(argument, context, aliases=aliases) for argument in args]
             if len(values) % 2:
@@ -5002,25 +6168,76 @@ class Executor:
         if name == "JSON_ARRAY":
             values = [self.evaluate(argument, context, aliases=aliases) for argument in args]
             return json.dumps(values, ensure_ascii=False, separators=(",", ":"))
-        if name in {"JSON_EXTRACT", "JSON_VALUE", "JSON_QUERY"} and len(args) >= 2:
+        if name in {"JSON_EXTRACT", "JSON_VALUE", "JSON_QUERY"} and args:
             document = self.evaluate(args[0], context, aliases=aliases)
-            path = self.evaluate(args[1], context, aliases=aliases)
-            value = self._json_lookup(document, path)
-            if value is None:
-                return None
-            if name == "JSON_QUERY":
+            if name == "JSON_QUERY" and len(args) == 1:
+                if self.dialect.name not in {"sqlserver", "sqlazure"}:
+                    return None
+                parsed = self._json_document(document)
                 return (
-                    json.dumps(value, ensure_ascii=False)
-                    if isinstance(value, (dict, list))
+                    self._json_query_output(parsed)
+                    if isinstance(parsed, (dict, list))
                     else None
                 )
-            if name == "JSON_VALUE":
-                if isinstance(value, (dict, list)):
+            if name in {"JSON_VALUE", "JSON_QUERY"}:
+                if len(args) < 2:
                     return None
-                return self._text(value)
-            if isinstance(value, (dict, list)):
-                return json.dumps(value, ensure_ascii=False)
-            return value
+                raw_path = self.evaluate(args[1], context, aliases=aliases)
+                path, _, strict = self._json_path_modifiers(raw_path)
+                found, value = self._json_lookup_state(document, path)
+                if not found:
+                    if strict:
+                        raise errors.ProgrammingError(
+                            f"{name} strict path '{self._text(raw_path)}' "
+                            "was not found in the JSON payload."
+                        )
+                    return None
+                if name == "JSON_QUERY":
+                    if isinstance(value, (dict, list)):
+                        return self._json_query_output(value)
+                    if strict:
+                        raise errors.ProgrammingError(
+                            f"JSON_QUERY strict path '{self._text(raw_path)}' "
+                            "was not found in the JSON payload."
+                        )
+                    return None
+                if isinstance(value, (dict, list)):
+                    if strict:
+                        raise errors.ProgrammingError(
+                            f"JSON_VALUE strict path '{self._text(raw_path)}' "
+                            "was not found in the JSON payload."
+                        )
+                    return None
+                if value is None:
+                    return None
+                return_type = None
+                if len(args) >= 3:
+                    return_type = self._text(
+                        self.evaluate(args[2], context, aliases=aliases)
+                    ).upper()
+                if return_type == "NUMBER":
+                    try:
+                        return Decimal(str(value))
+                    except (TypeError, ValueError):
+                        return None
+                text_value = self._text(value)
+                if len(text_value) > 4000:
+                    if strict:
+                        raise errors.ProgrammingError(
+                            f"JSON_VALUE strict path '{self._text(raw_path)}' "
+                            "exceeds the 4000 character limit."
+                        )
+                    return None
+                return text_value
+            if len(args) >= 2:
+                path = self.evaluate(args[1], context, aliases=aliases)
+                value = self._json_lookup(document, path)
+                if value is None:
+                    return None
+                if isinstance(value, (dict, list)):
+                    return json.dumps(value, ensure_ascii=False)
+                return value
+            return None
         if name == "JSON_VALID" and len(args) == 1:
             value = self.evaluate(args[0], context, aliases=aliases)
             if value is None:
@@ -5087,13 +6304,98 @@ class Executor:
         if name == "LIKE" and len(values) in {2, 3}:
             if values[0] is None or values[1] is None:
                 return None
-            escape = self._text(values[2]) if len(values) == 3 and values[2] is not None else None
+            escape = (
+                self._text(values[2])
+                if len(values) == 3 and values[2] is not None
+                else self.dialect.like_default_escape
+            )
             return 1 if like_match(
                 values[0],
                 values[1],
                 escape=escape,
                 case_insensitive=self.dialect.text_case_insensitive,
             ) else 0
+
+        if (
+            self.dialect.name == "firebird"
+            and name == "RDB$SET_CONTEXT"
+            and len(values) >= 3
+        ):
+            namespace = self._text(values[0]).upper()
+            context_key = self._text(values[1]).casefold()
+            if namespace == "USER_SESSION":
+                target = self.user_session_context
+            elif namespace == "USER_TRANSACTION":
+                target = self.user_transaction_context
+            else:
+                return None
+            existed = context_key in target
+            if values[2] is None:
+                target.pop(context_key, None)
+            else:
+                target[context_key] = values[2]
+            return 1 if existed else 0
+
+        if (
+            self.dialect.name == "firebird"
+            and name == "RDB$GET_CONTEXT"
+            and len(values) >= 2
+        ):
+            namespace = self._text(values[0]).upper()
+            context_key = self._text(values[1]).upper()
+            if namespace == "SYSTEM":
+                if context_key == "CURRENT_USER":
+                    return self.dynamic_user or "SYSDBA"
+                if context_key == "CURRENT_ROLE":
+                    return self.dynamic_role or "NONE"
+                if context_key in {"CURRENT_DATABASE", "CURRENT_CATALOG"}:
+                    return self.dialect.default_schema
+                if context_key in {"CURRENT_CONNECTION", "CURRENT_TRANSACTION"}:
+                    return 1
+                if context_key == "NETWORK_PROTOCOL":
+                    return "XNET"
+                if context_key == "CLIENT_HOST":
+                    return socket.gethostname()
+                if context_key in {"CLIENT_PID", "CLIENT_ADDRESS"}:
+                    return str(os.getpid())
+                if context_key == "CLIENT_PROCESS":
+                    return os.path.splitext(os.path.basename(sys.executable))[0]
+                if context_key == "ENGINE_VERSION":
+                    return f"Firebird {self.dialect.version}"
+                if context_key == "ISOLATION_LEVEL":
+                    return "SNAPSHOT TABLE STABILITY"
+                if context_key == "ROW_COUNT":
+                    return self.last_rowcount
+                if context_key == "SQLSTATE":
+                    return "00000"
+                if context_key in {"SQLCODE", "GDSCODE"}:
+                    return 0
+                if context_key == "RESETTING":
+                    return False
+                if context_key in {"WIRE_COMPRESSED", "WIRE_ENCRYPTED"}:
+                    return None
+                return None
+            if namespace == "USER_SESSION":
+                return self.user_session_context.get(context_key.casefold())
+            if namespace == "USER_TRANSACTION":
+                return self.user_transaction_context.get(context_key.casefold())
+            return None
+
+        if name == "OVERLAY" and len(values) in {3, 4}:
+            if any(value is None for value in values):
+                return None
+            text = self._text(values[0])
+            replacement = self._text(values[1])
+            start = max(1, int(values[2]))
+            if len(values) == 4:
+                length = int(values[3])
+            else:
+                length = len(replacement)
+            return (
+                text[: start - 1]
+                + replacement
+                + text[start - 1 + length :]
+            )
 
         callback = self.python_functions.get(name.upper())
         if callback is not None:
@@ -5114,6 +6416,16 @@ class Executor:
         if extra is not provider_functions.NOT_HANDLED:
             return extra
 
+        if (
+            self.dialect.name == "firebird"
+            and name in {"WEEK", "WEEKDAY", "YEARDAY", "MILLISECOND", "MICROSECOND"}
+            and len(values) == 1
+        ):
+            return (
+                None
+                if values[0] is None
+                else _firebird_temporal_part(name, values[0])
+            )
         if name in {"YEAR", "MONTH", "DAY", "HOUR", "MINUTE", "SECOND"} and len(values) == 1:
             return None if values[0] is None else _temporal_part(name, values[0])
         if name in {"LOWER", "LCASE"} and len(values) == 1:
@@ -5197,61 +6509,115 @@ class Executor:
 
     # --- value helpers ---------------------------------------------------
 
-    def _json_lookup(self, document: object, path: object) -> object:
-        """Navigate a JSON document using a simple dot/bracket path."""
+    def _json_document(self, document: object) -> object:
+        """Parse a JSON document value without raising on invalid input."""
 
+        if isinstance(document, (dict, list)):
+            return document
         if document is None:
             return None
-        parsed = document
         if isinstance(document, (str, bytes, bytearray)):
             try:
-                parsed = json.loads(self._text(document))
+                return json.loads(self._text(document))
             except (TypeError, ValueError):
                 return None
+        if isinstance(document, (int, float, bool)):
+            return document
+        return None
+
+    def _json_compact(self, value: object) -> str:
+        """Serialize a JSON value in compact form."""
+
+        return json.dumps(value, ensure_ascii=False, separators=(",", ":"))
+
+    def _json_query_output(self, value: object) -> str:
+        """Serialize a JSON_QUERY fragment using the provider's formatting."""
+
+        compact = self.dialect.name in {"sqlserver", "sqlazure"}
+        return json.dumps(
+            value,
+            ensure_ascii=False,
+            separators=(",", ":") if compact else None,
+        )
+
+    def _json_path_modifiers(self, path: object) -> tuple[str, bool, bool]:
+        """Split SQL Server ``append``/``strict`` prefixes from a JSON path."""
+
+        text = self._text(path).strip()
+        append = False
+        strict = False
+        if text.casefold().startswith("append "):
+            append = True
+            text = text[7:].lstrip()
+        if text.casefold().startswith("strict "):
+            strict = True
+            text = text[7:].lstrip()
+        return text, append, strict
+
+    def _json_path_parts(self, path: object) -> list[object] | None:
+        """Convert a dot/bracket JSON path into lookup parts."""
+
         if isinstance(path, int):
-            parts: list[object] = [path]
-        else:
-            text = self._text(path).strip()
-            if text.startswith("$"):
-                text = text[1:]
-            if text.startswith("."):
-                text = text[1:]
-            parts = []
-            token = ""
-            index = 0
-            while index < len(text):
-                char = text[index]
-                if char == ".":
-                    if token:
-                        parts.append(token)
-                        token = ""
-                    index += 1
-                    continue
-                if char == "[":
-                    if token:
-                        parts.append(token)
-                        token = ""
-                    end = text.find("]", index)
-                    if end < 0:
-                        return None
-                    parts.append(int(text[index + 1:end]))
-                    index = end + 1
-                    continue
-                token += char
+            return [path]
+        text = self._text(path).strip()
+        if text.startswith("$"):
+            text = text[1:]
+        if text.startswith("."):
+            text = text[1:]
+        parts: list[object] = []
+        token = ""
+        index = 0
+        while index < len(text):
+            char = text[index]
+            if char == ".":
+                if token:
+                    parts.append(token)
+                    token = ""
                 index += 1
-            if token:
-                parts.append(token)
+                continue
+            if char == "[":
+                if token:
+                    parts.append(token)
+                    token = ""
+                end = text.find("]", index)
+                if end < 0:
+                    return None
+                try:
+                    parts.append(int(text[index + 1:end].strip()))
+                except ValueError:
+                    return None
+                index = end + 1
+                continue
+            token += char
+            index += 1
+        if token:
+            parts.append(token)
+        return parts
+
+    def _json_lookup_state(self, document: object, path: object) -> tuple[bool, object]:
+        """Return whether a JSON path exists and the value found there."""
+
+        parsed = self._json_document(document)
+        parts = self._json_path_parts(path)
+        if parsed is None or parts is None:
+            return False, None
         value = parsed
         for part in parts:
             if isinstance(part, int):
                 if not isinstance(value, list) or not 0 <= part < len(value):
-                    return None
+                    return False, None
                 value = value[part]
             else:
                 if not isinstance(value, dict) or part not in value:
-                    return None
+                    return False, None
                 value = value[part]
-        return value
+        return True, value
+
+    def _json_lookup(self, document: object, path: object) -> object:
+        """Navigate a JSON document using a simple dot/bracket path."""
+
+        found, value = self._json_lookup_state(document, path)
+        return value if found else None
 
     def _json_access(self, document: object, path: object, unquote: bool) -> object:
         value = self._json_lookup(document, path)
@@ -5305,15 +6671,27 @@ class Executor:
                 )
         scope = ParameterScope(bound)
         body_ast = getattr(function, "body_ast", None)
-        if body_ast is not None:
-            return self.evaluate(body_ast, scope)
-        body = function.body_sql.strip()
-        if not body:
-            raise errors.ProgrammingError("A stored function requires a scalar SQL body")
-        statement = parse(body if body.upper().startswith("SELECT") else f"SELECT {body}", self.dialect)
-        if not isinstance(statement, ast.SelectStatement) or len(statement.items) != 1:
-            raise errors.ProgrammingError("A stored function requires one scalar SQL expression")
-        return self.evaluate(statement.items[0].expr, scope)
+        previous_scope = self.procedure_scope
+        self.procedure_scope = scope
+        try:
+            if body_ast is not None:
+                return self.evaluate(body_ast, scope)
+            body = function.body_sql.strip()
+            if not body:
+                raise errors.ProgrammingError(
+                    "A stored function requires a scalar SQL body"
+                )
+            statement = parse(
+                body if body.upper().startswith("SELECT") else f"SELECT {body}",
+                self.dialect,
+            )
+            if not isinstance(statement, ast.SelectStatement) or len(statement.items) != 1:
+                raise errors.ProgrammingError(
+                    "A stored function requires one scalar SQL expression"
+                )
+            return self.evaluate(statement.items[0].expr, scope)
+        finally:
+            self.procedure_scope = previous_scope
 
     def _bind_parameter(self, expr: ast.ParameterRef) -> object:
         parameters = self.parameters
@@ -5333,6 +6711,14 @@ class Executor:
                     code=None,
                 ) from None
         if not isinstance(parameters, Mapping):
+            scope_values = getattr(self.procedure_scope, "values", None)
+            if isinstance(scope_values, Mapping):
+                key = str(expr.key)
+                if key in scope_values:
+                    return scope_values[key]
+                for candidate, value in scope_values.items():
+                    if str(candidate).casefold() == key.casefold():
+                        return value
             raise errors.ParameterError(
                 errors.parameter_not_found(str(expr.key)),
                 provider=self.dialect.name,
@@ -5344,6 +6730,14 @@ class Executor:
         for candidate, value in parameters.items():
             if str(candidate).casefold() == key.casefold():
                 return value
+        scope = self.procedure_scope
+        values = getattr(scope, "values", None)
+        if isinstance(values, Mapping):
+            if key in values:
+                return values[key]
+            for candidate, value in values.items():
+                if str(candidate).casefold() == key.casefold():
+                    return value
         raise errors.ParameterError(
             errors.parameter_not_found(key),
             provider=self.dialect.name,
@@ -5440,6 +6834,10 @@ def _contains_window(expr: ast.Expr) -> bool:
         return _contains_window(expr.operand)
     if isinstance(expr, ast.InList):
         return _contains_window(expr.operand) or any(_contains_window(item) for item in expr.items)
+    if isinstance(expr, ast.MemberOf):
+        return _contains_window(expr.operand) or _contains_window(expr.array)
+    if isinstance(expr, ast.AnyAllSubquery):
+        return _contains_window(expr.operand)
     if isinstance(expr, ast.InSubquery):
         return _contains_window(expr.operand)
     if isinstance(expr, ast.Like):
@@ -5479,6 +6877,10 @@ def _contains_aggregate(expr: ast.Expr) -> bool:
         return _contains_aggregate(expr.operand)
     if isinstance(expr, ast.InList):
         return _contains_aggregate(expr.operand) or any(_contains_aggregate(item) for item in expr.items)
+    if isinstance(expr, ast.MemberOf):
+        return _contains_aggregate(expr.operand) or _contains_aggregate(expr.array)
+    if isinstance(expr, ast.AnyAllSubquery):
+        return _contains_aggregate(expr.operand)
     if isinstance(expr, ast.Like):
         return _contains_aggregate(expr.operand) or _contains_aggregate(expr.pattern) or (
             expr.escape is not None and _contains_aggregate(expr.escape)
@@ -5520,6 +6922,11 @@ def _expression_info(expr: ast.Expr, name: str) -> ColumnInfo:
         return ColumnInfo(name)
     if isinstance(expr, ast.Literal):
         return ColumnInfo(name, infer_db_type(expr.value))
+    if isinstance(expr, ast.Cast):
+        if expr.is_array or expr.type_name.strip().endswith("[]"):
+            return ColumnInfo(name, DbType.OBJECT)
+        db_type, size, scale = parse_sql_type(expr.type_name, expr.raw_args)
+        return ColumnInfo(name, db_type, size, scale)
     if isinstance(expr, ast.FunctionCall):
         upper = expr.name.upper()
         if upper in {"COUNT", "COUNT_BIG"}:

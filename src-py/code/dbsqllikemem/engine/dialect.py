@@ -26,6 +26,7 @@ class Dialect:
     quote_close: str = '"'
     text_case_insensitive: bool = False
     like_case_insensitive: bool = True
+    like_default_escape: str | None = None
     implicit_numeric_string: bool = True
     pipe_concat: bool = False
     plus_concat: bool = False
@@ -40,6 +41,8 @@ class Dialect:
     supports_on_duplicate: bool = False
     supports_returning: bool = False
     supports_cte_materialized: bool = False
+    supports_guid_input_output: bool = True
+    supports_datetimeoffset_input_output: bool = True
     feature_min_versions: dict[str, tuple[int, ...]] = field(default_factory=dict)
     version: str = ""
 
@@ -67,6 +70,25 @@ class Dialect:
         """Return the selected version as a tuple of integers."""
 
         return tuple(int(part) for part in self.version.split("."))
+
+    @property
+    def sqlserver_year(self) -> int:
+        """Return the simulated SQL Server year for SQL Server and Azure."""
+
+        if self.name != "sqlazure":
+            return self.version_tuple[0]
+        compatibility_years = {
+            100: 2008,
+            110: 2012,
+            120: 2014,
+            130: 2016,
+            140: 2017,
+            150: 2019,
+            160: 2022,
+            170: 2025,
+        }
+        level = self.version_tuple[0]
+        return compatibility_years.get(level, level)
 
     def supports(self, feature: str) -> bool:
         """Return whether the selected version exposes a feature."""
@@ -191,6 +213,7 @@ class MySqlDialect(Dialect):
     quote_close: str = "`"
     text_case_insensitive: bool = True
     like_case_insensitive: bool = True
+    like_default_escape: str | None = "\\"
     supports_order_by_nulls: bool = False
     supports_on_duplicate: bool = True
     feature_min_versions: dict[str, tuple[int, ...]] = field(default_factory=lambda: {
@@ -290,6 +313,7 @@ class OracleDialect(Dialect):
     pipe_concat: bool = True
     supports_limit: bool = False
     supports_release_savepoint: bool = False
+    supports_guid_input_output: bool = False
 
 
 @dataclass
@@ -303,6 +327,8 @@ class FirebirdDialect(Dialect):
     supports_first: bool = True
     supports_limit: bool = False
     supports_returning: bool = True
+    supports_guid_input_output: bool = False
+    supports_datetimeoffset_input_output: bool = False
     feature_min_versions: dict[str, tuple[int, ...]] = field(default_factory=lambda: {
         "execute_block": (1, 5),
         "merge": (2, 1),
@@ -319,6 +345,7 @@ class Db2Dialect(Dialect):
     schema_aliases: tuple[str, ...] = ("DefaultSchema",)
     pipe_concat: bool = True
     supports_limit: bool = False
+    supports_guid_input_output: bool = False
     feature_min_versions: dict[str, tuple[int, ...]] = field(default_factory=lambda: {
         "merge": (9,),
         "cte": (8,),
@@ -330,6 +357,8 @@ class AutoDialect(SqliteDialect):
     """Auto resolution starts from SQLite until a provider marker is found."""
 
     name: str = "auto"
+    supports_top: bool = True
+    supports_first: bool = True
 
 
 _DIALECTS: dict[str, type[Dialect]] = {

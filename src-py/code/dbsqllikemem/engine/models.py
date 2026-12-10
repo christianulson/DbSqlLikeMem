@@ -122,6 +122,7 @@ class IndexDef:
     column_names: tuple[str, ...]
     unique: bool = False
     expressions: tuple[object, ...] = ()
+    include_columns: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -235,6 +236,14 @@ class ColumnDef:
             return next(
                 item for item in self.enum_values if item.casefold() == text.casefold()
             )
+
+        if (
+            self.db_type in {DbType.DATETIME, DbType.DATETIME2}
+            and isinstance(value, datetime)
+            and value.tzinfo is not None
+            and self.table.schema.database.provider in {"mysql", "mariadb"}
+        ):
+            value = value.replace(tzinfo=None)
 
         try:
             converted = convert_value(value, self.db_type)
@@ -692,10 +701,32 @@ class TableMock:
         *,
         unique: bool = False,
         expressions: Sequence[object] = (),
+        include_columns: Sequence[str] = (),
     ) -> IndexDef:
         """Register an index; unique indexes also enforce uniqueness."""
 
         resolved = tuple(self.get_column(column) for column in columns)
+        if len({column.ordinal for column in resolved}) != len(resolved):
+            raise self.database.error(
+                errors.ProgrammingError,
+                "An index cannot contain duplicate key columns.",
+                None,
+            )
+        included = tuple(self.get_column(column) for column in include_columns)
+        if len({column.ordinal for column in included}) != len(included):
+            raise self.database.error(
+                errors.ProgrammingError,
+                "An index cannot contain duplicate include columns.",
+                None,
+            )
+        if {column.ordinal for column in resolved} & {
+            column.ordinal for column in included
+        }:
+            raise self.database.error(
+                errors.ProgrammingError,
+                "Include columns cannot overlap key columns.",
+                None,
+            )
         normalized = normalize_identifier(name)
         if any(index.name.casefold() == normalized.casefold() for index in self.indexes):
             raise self.database.error(
@@ -709,6 +740,7 @@ class TableMock:
             tuple(column.name for column in resolved),
             unique,
             tuple(expressions),
+            tuple(column.name for column in included),
         )
         self.indexes.append(index)
         if unique and resolved:
@@ -1053,18 +1085,24 @@ class TableMock:
         if index < len(self._row_partitions):
             del self._row_partitions[index]
 
-    def snapshot(self) -> tuple[tuple[tuple[object, ...], ...], tuple[str | None, ...], int]:
-        """Capture rows, partitions and identity state for rollback."""
+    def snapshot(self) -> tuple[tuple[tuple[object, ...], ...], tuple[str | None, ...], int, tuple[TriggerDef, ...]]:
+        """Capture rows, partitions, identity and triggers for rollback."""
 
-        return tuple(self._rows), tuple(self._row_partitions), self.next_identity
+        return (
+            tuple(self._rows),
+            tuple(self._row_partitions),
+            self.next_identity,
+            tuple(self.triggers),
+        )
 
-    def restore(self, snapshot: tuple[tuple[tuple[object, ...], ...], tuple[str | None, ...], int]) -> None:
-        """Restore rows, partitions and identity state captured by ``snapshot``."""
+    def restore(self, snapshot: tuple[tuple[tuple[object, ...], ...], tuple[str | None, ...], int, tuple[TriggerDef, ...]]) -> None:
+        """Restore rows, partitions, identity and triggers captured by ``snapshot``."""
 
-        rows, partitions, next_identity = snapshot
+        rows, partitions, next_identity, triggers = snapshot
         self._rows = list(rows)
         self._row_partitions = list(partitions)
         self.next_identity = next_identity
+        self.triggers = list(triggers)
 
     def _error(self, kind: type[errors.SqlMockError], message: str, code: int | None) -> errors.SqlMockError:
         return kind(message, provider=self.database.provider, code=code)
@@ -1246,6 +1284,7 @@ class SequenceDef:
     increment: int = 1
     current: int | None = None
     is_called: bool = False
+    owned_by: str | None = None
 
     def __post_init__(self) -> None:
         if not normalize_identifier(self.name):
@@ -1297,6 +1336,7 @@ class DatabaseMock:
         self._procedures: dict[str, object] = {}
         self._functions: dict[str, object] = {}
         self._create_schema(self.dialect.default_schema)
+        self.global_temp_schema = SchemaMock(self, "global_temp")
 
     def __repr__(self) -> str:
         return f"DatabaseMock({self.provider!r}, {self.version!r}, schemas={len(self._schemas)})"
@@ -1437,7 +1477,7 @@ class DatabaseMock:
 
         self.get_schema(schema).drop_table(name, if_exists=if_exists)
 
-    def add_sequence(self, name: str, *, start: int = 1, increment: int = 1, if_not_exists: bool = False) -> SequenceDef:
+    def add_sequence(self, name: str, *, start: int = 1, increment: int = 1, if_not_exists: bool = False, owned_by: str | None = None) -> SequenceDef:
         """Register a sequence shared by the database connections."""
 
         key = ".".join(identifier_key(part) for part in split_qualified_name(name) if part)
@@ -1450,7 +1490,7 @@ class DatabaseMock:
                 f"A sequence '{normalize_identifier(name)}' já existe.",
                 None,
             )
-        sequence = SequenceDef(normalize_identifier(name), start=start, increment=increment)
+        sequence = SequenceDef(normalize_identifier(name), start=start, increment=increment, owned_by=owned_by)
         self._sequences[key] = sequence
         return sequence
 
@@ -1502,10 +1542,13 @@ class DatabaseMock:
         *,
         restart: int | None = None,
         increment: int | None = None,
+        owned_by: str | None = None,
     ) -> SequenceDef:
         """Change the restart point or increment of a sequence."""
 
         sequence = self.get_sequence(name)
+        if owned_by is not None:
+            sequence.owned_by = owned_by or None
         if restart is not None:
             sequence.start = restart
             sequence.current = restart
@@ -1634,17 +1677,49 @@ class DatabaseMock:
         for schema in self._schemas.values():
             yield from schema.tables
 
-    def snapshot(self) -> dict[str, dict[str, tuple[tuple[tuple[object, ...], ...], int]]]:
-        """Capture every table for transaction rollback."""
+    def snapshot(self) -> dict[str, object]:
+        """Capture tables, sequences, procedures and functions for rollback."""
 
-        return {key: schema.snapshot() for key, schema in self._schemas.items()}
+        captured: dict[str, object] = {
+            key: schema.snapshot() for key, schema in self._schemas.items()
+        }
+        captured["__sequences__"] = {
+            key: (
+                sequence.current,
+                sequence.is_called,
+                sequence.start,
+                sequence.increment,
+            )
+            for key, sequence in self._sequences.items()
+        }
+        captured["__procedures__"] = dict(self._procedures)
+        captured["__functions__"] = dict(self._functions)
+        return captured
 
-    def restore(self, snapshot: Mapping[str, Mapping[str, tuple[tuple[tuple[object, ...], ...], int]]]) -> None:
-        """Restore every table captured by ``snapshot``."""
+    def restore(self, snapshot: Mapping[str, object]) -> None:
+        """Restore tables, sequences, procedures and functions from ``snapshot``."""
 
+        procedures = snapshot.get("__procedures__")
+        if isinstance(procedures, Mapping):
+            self._procedures = dict(procedures)
+        functions = snapshot.get("__functions__")
+        if isinstance(functions, Mapping):
+            self._functions = dict(functions)
+        sequences = snapshot.get("__sequences__")
+        if isinstance(sequences, Mapping):
+            for key, state in sequences.items():
+                sequence = self._sequences.get(key)
+                if sequence is None or not isinstance(state, tuple):
+                    continue
+                sequence.current = state[0]
+                sequence.is_called = state[1]
+                sequence.start = state[2]
+                sequence.increment = state[3]
         for key, state in snapshot.items():
+            if key in {"__sequences__", "__procedures__", "__functions__"}:
+                continue
             schema = self._schemas.get(key)
-            if schema is not None:
+            if schema is not None and isinstance(state, Mapping):
                 schema.restore(state)
 
     def reset_identity(self, table: str, *, schema: str | None = None, next_identity: int = 1) -> TableMock:

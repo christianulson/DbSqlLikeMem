@@ -193,6 +193,8 @@ def parse_sql_type(name: str, raw_args: str | None = None) -> tuple[DbType, int 
         raise ValueError("Invalid type arguments")
 
     if db_type in TEXT_TYPES or db_type == DbType.BINARY:
+        if len(parts) == 1 and parts[0].upper() == "MAX":
+            return db_type, None, None
         if len(parts) != 1 or not parts[0].isdigit() or int(parts[0]) <= 0:
             raise ValueError("Invalid type arguments")
         return db_type, int(parts[0]), None

@@ -10,6 +10,7 @@ from dbsqllikemem.engine import (
     ForeignKeyViolationError,
     NativeDatabase,
     NullViolationError,
+    UnsupportedFeatureError,
 )
 
 
@@ -213,19 +214,32 @@ class CoreFeatureTests(unittest.TestCase):
                     connection.execute(
                         "INSERT INTO source_t VALUES (1, 30), (3, 40)"
                     )
-                    self.assertEqual(
-                        connection.execute(
-                            "UPDATE target_t SET v = source_t.v "
-                            "FROM source_t WHERE target_t.id = source_t.id"
-                        ).rowcount,
-                        1,
-                    )
-                    self.assertEqual(
-                        connection.execute(
-                            "SELECT v FROM target_t WHERE id = 1"
-                        ).fetchone(),
-                        (30,),
-                    )
+                    if provider in {"mysql", "mariadb"}:
+                        with self.assertRaises(UnsupportedFeatureError):
+                            connection.execute(
+                                "UPDATE target_t SET v = source_t.v "
+                                "FROM source_t WHERE target_t.id = source_t.id"
+                            )
+                        self.assertEqual(
+                            connection.execute(
+                                "SELECT v FROM target_t WHERE id = 1"
+                            ).fetchone(),
+                            (10,),
+                        )
+                    else:
+                        self.assertEqual(
+                            connection.execute(
+                                "UPDATE target_t SET v = source_t.v "
+                                "FROM source_t WHERE target_t.id = source_t.id"
+                            ).rowcount,
+                            1,
+                        )
+                        self.assertEqual(
+                            connection.execute(
+                                "SELECT v FROM target_t WHERE id = 1"
+                            ).fetchone(),
+                            (30,),
+                        )
                     self.assertEqual(
                         connection.execute(
                             "INSERT INTO target_t (id, v) "
@@ -351,6 +365,30 @@ class CoreFeatureTests(unittest.TestCase):
                         (2,),
                     )
 
+    def test_group_by_ordinal(self) -> None:
+        for provider in ("sqlite", "mysql", "mariadb", "postgresql"):
+            with self.subTest(provider=provider):
+                with NativeDatabase(provider) as database, database.session() as connection:
+                    connection.execute("CREATE TABLE group_ordinal (id INT, v INT)")
+                    connection.execute(
+                        "INSERT INTO group_ordinal VALUES "
+                        "(1, 10), (2, 10), (3, 20)"
+                    )
+                    self.assertEqual(
+                        connection.execute(
+                            "SELECT v, COUNT(*) FROM group_ordinal "
+                            "GROUP BY 1 ORDER BY 1"
+                        ).fetchall(),
+                        [(10, 2), (20, 1)],
+                    )
+                    self.assertEqual(
+                        connection.execute(
+                            "SELECT COUNT(*), v FROM group_ordinal "
+                            "GROUP BY 2 ORDER BY 2"
+                        ).fetchall(),
+                        [(2, 10), (1, 20)],
+                    )
+
     def test_rollup_and_grouping_sets(self) -> None:
         with NativeDatabase("postgresql") as database, database.session() as connection:
             connection.execute("CREATE TABLE rollup_t (grp INT, v INT)")
@@ -373,6 +411,118 @@ class CoreFeatureTests(unittest.TestCase):
                 ).fetchall(),
                 expected,
             )
+
+    def test_quantified_subquery_predicates(self) -> None:
+        providers = ("mysql", "postgresql", "sqlserver")
+        for provider in providers:
+            with self.subTest(provider=provider):
+                with NativeDatabase(provider) as database, database.session() as connection:
+                    connection.execute(
+                        "CREATE TABLE exists_users (id INT, name VARCHAR(20))"
+                    )
+                    connection.execute(
+                        "CREATE TABLE exists_orders "
+                        "(id INT, userid INT, amount DECIMAL(10, 2))"
+                    )
+                    connection.execute(
+                        "INSERT INTO exists_users VALUES "
+                        "(1, 'Ana'), (2, 'Bob'), (3, 'Cid')"
+                    )
+                    connection.execute(
+                        "INSERT INTO exists_orders VALUES "
+                        "(10, 2, 50), (11, 3, 60)"
+                    )
+                    self.assertEqual(
+                        connection.execute(
+                            "SELECT u.id FROM exists_users u WHERE EXISTS "
+                            "(SELECT 1 FROM exists_orders o WHERE o.userid = u.id) "
+                            "ORDER BY u.id"
+                        ).fetchall(),
+                        [(2,), (3,)],
+                    )
+                    self.assertEqual(
+                        connection.execute(
+                            "SELECT u.id FROM exists_users u WHERE NOT EXISTS "
+                            "(SELECT 1 FROM exists_orders o WHERE o.userid = u.id) "
+                            "ORDER BY u.id"
+                        ).fetchall(),
+                        [(1,)],
+                    )
+                    self.assertEqual(
+                        connection.execute(
+                            "SELECT u.id FROM exists_users u LEFT JOIN "
+                            "exists_orders o ON o.userid = u.id "
+                            "WHERE o.userid IS NULL ORDER BY u.id"
+                        ).fetchall(),
+                        [(1,)],
+                    )
+                    self.assertEqual(
+                        connection.execute(
+                            "SELECT u.id FROM exists_users u WHERE u.id = ANY "
+                            "(SELECT o.userid FROM exists_orders o) "
+                            "ORDER BY u.id"
+                        ).fetchall(),
+                        [(2,), (3,)],
+                    )
+                    self.assertEqual(
+                        connection.execute(
+                            "SELECT u.id FROM exists_users u WHERE u.id = SOME "
+                            "((SELECT o.userid FROM exists_orders o)) "
+                            "ORDER BY u.id"
+                        ).fetchall(),
+                        [(2,), (3,)],
+                    )
+                    self.assertEqual(
+                        connection.execute(
+                            "SELECT u.id FROM exists_users u WHERE u.id < ALL "
+                            "(SELECT o.userid FROM exists_orders o) "
+                            "ORDER BY u.id"
+                        ).fetchall(),
+                        [(1,)],
+                    )
+                    self.assertEqual(
+                        connection.execute(
+                            "SELECT u.id FROM exists_users u WHERE u.id = ANY "
+                            "((SELECT o.userid FROM exists_orders o)) "
+                            "ORDER BY u.id"
+                        ).fetchall(),
+                        [(2,), (3,)],
+                    )
+                    self.assertEqual(
+                        connection.execute(
+                            "SELECT u.id FROM exists_users u WHERE u.id NOT IN "
+                            "(2, NULL) ORDER BY u.id"
+                        ).fetchall(),
+                        [],
+                    )
+                    connection.execute(
+                        "UPDATE exists_orders SET userid = NULL WHERE id = 10"
+                    )
+                    self.assertEqual(
+                        connection.execute(
+                            "SELECT u.id FROM exists_users u WHERE u.id = ANY "
+                            "(SELECT o.userid FROM exists_orders o) "
+                            "ORDER BY u.id"
+                        ).fetchall(),
+                        [(3,)],
+                    )
+                    self.assertEqual(
+                        connection.execute(
+                            "SELECT u.id FROM exists_users u WHERE u.id < ALL "
+                            "(SELECT o.userid FROM exists_orders o) "
+                            "ORDER BY u.id"
+                        ).fetchall(),
+                        [],
+                    )
+                    connection.execute("DELETE FROM exists_orders")
+                    self.assertEqual(
+                        connection.execute(
+                            "SELECT u.id FROM exists_users u WHERE u.id > ALL "
+                            "(SELECT o.userid FROM exists_orders o) "
+                            "ORDER BY u.id"
+                        ).fetchall(),
+                        [(1,), (2,), (3,)],
+                    )
 
     def test_case_and_null_expressions(self) -> None:
         with NativeDatabase("sqlite") as database, database.session() as connection:

@@ -6,7 +6,7 @@ the original token spelling so aliases and error messages stay stable.
 
 from __future__ import annotations
 
-from dataclasses import replace
+from dataclasses import fields, is_dataclass, replace
 from decimal import Decimal
 import re
 from typing import Sequence
@@ -21,6 +21,33 @@ class ParseError(errors.ProgrammingError):
     """Report invalid SQL before execution starts."""
 
 
+_CONVERT_TYPE_NAMES = frozenset(
+    {
+        "BIGINT",
+        "BINARY",
+        "BIT",
+        "BLOB",
+        "CHAR",
+        "CLOB",
+        "DATE",
+        "DATETIME",
+        "DECIMAL",
+        "DOUBLE",
+        "FLOAT",
+        "INT",
+        "INTEGER",
+        "NCHAR",
+        "NUMERIC",
+        "NVARCHAR",
+        "REAL",
+        "SMALLINT",
+        "TEXT",
+        "TIME",
+        "TIMESTAMP",
+        "VARBINARY",
+        "VARCHAR",
+    }
+)
 _TYPE_JOINERS = {
     "PRECISION",
     "VARYING",
@@ -62,8 +89,9 @@ class Parser:
             sql,
             backslash_escapes=dialect.name in {"mysql", "mariadb"},
             double_quote_identifiers=dialect.name not in {"mysql", "mariadb"},
-            bracket_identifiers=dialect.name in {"sqlserver", "sqlazure"},
+            bracket_identifiers=dialect.name in {"sqlserver", "sqlazure", "auto"},
             hash_comments=dialect.name in {"mysql", "mariadb"},
+            hash_identifiers=dialect.name in {"sqlserver", "sqlazure"},
         )
         self.index = 0
 
@@ -211,6 +239,8 @@ class Parser:
                 statement = self.parse_alter()
             elif keyword in {"BEGIN", "START", "COMMIT", "ROLLBACK", "SAVEPOINT", "RELEASE"}:
                 statement = self.parse_transaction()
+            elif keyword == "SET":
+                statement = self.parse_set()
             else:
                 raise self.error(f"Unsupported statement {token.text!r}")
         else:
@@ -259,6 +289,16 @@ class Parser:
 
         order_by = self.parse_order_by()
         limit, offset = self.parse_limit_offset()
+        if (
+            offset is not None
+            and not order_by
+            and self.dialect.name in {"sqlserver", "sqlazure"}
+        ):
+            raise errors.ProgrammingError(
+                "OFFSET requires ORDER BY. Adicione ORDER BY a consulta.",
+                provider=self.dialect.name,
+                code=None,
+            )
         for_json = None
         locking = None
         if self.match_keyword("FOR"):
@@ -266,16 +306,31 @@ class Parser:
                 mode = "AUTO" if self.match_word("AUTO") else "PATH"
                 self.match_word("PATH")
                 for_json = mode
-                self.match_symbol(TokenKind.COMMA)
-                if (
-                    self.peek().kind in (TokenKind.IDENTIFIER, TokenKind.KEYWORD)
-                    and self.peek().text.upper() == "WITHOUT_ARRAY_WRAPPER"
-                ):
-                    self.advance()
-                    for_json += ":RAW"
-                elif self.match_keyword("WITHOUT"):
-                    self.expect_identifier("ARRAY_WRAPPER")
-                    for_json += ":RAW"
+                if self.match_symbol(TokenKind.COMMA):
+                    while True:
+                        if (
+                            self.peek().kind
+                            in (TokenKind.IDENTIFIER, TokenKind.KEYWORD)
+                            and self.peek().text.upper()
+                            == "WITHOUT_ARRAY_WRAPPER"
+                        ):
+                            self.advance()
+                            for_json += ":RAW"
+                        elif self.match_word("WITHOUT"):
+                            self.expect_identifier("ARRAY_WRAPPER")
+                            for_json += ":RAW"
+                        elif self.match_word("ROOT"):
+                            self.expect_symbol(TokenKind.LPAREN)
+                            root_token = self.peek()
+                            self.advance()
+                            self.expect_symbol(TokenKind.RPAREN)
+                            for_json += f":ROOT={root_token.value}"
+                        elif self.match_word("INCLUDE_NULL_VALUES"):
+                            for_json += ":NULLS"
+                        else:
+                            break
+                        if not self.match_symbol(TokenKind.COMMA):
+                            break
             elif self.match_keyword("UPDATE"):
                 if self.dialect.name not in {"mysql", "mariadb", "postgresql"}:
                     raise self.error(
@@ -309,17 +364,33 @@ class Parser:
             self.match_word("SHARE")
             self.match_word("MODE")
             locking = "LOCK IN SHARE MODE"
+        if self.dialect.name in {"sqlserver", "sqlazure"} and self.match_word("OPTION"):
+            self.expect_symbol(TokenKind.LPAREN)
+            depth = 1
+            while depth > 0:
+                token = self.advance()
+                if token.kind is TokenKind.LPAREN:
+                    depth += 1
+                elif token.kind is TokenKind.RPAREN:
+                    depth -= 1
+                elif token.kind is TokenKind.EOF:
+                    raise self.error("Unterminated OPTION clause")
         if len(parts) == 1 and not operators:
             part = parts[0]
+            where, row_limit = self._normalize_auto_rownum(
+                part.where,
+                limit if limit is not None else part.limit,
+                offset if offset is not None else part.offset,
+            )
             return ast.SelectStatement(
                 items=part.items,
                 source=part.source,
                 joins=part.joins,
-                where=part.where,
+                where=where,
                 group_by=part.group_by,
                 having=part.having,
                 order_by=tuple(order_by),
-                limit=limit if limit is not None else part.limit,
+                limit=row_limit,
                 offset=offset if offset is not None else part.offset,
                 distinct=part.distinct,
                 distinct_on=part.distinct_on,
@@ -339,6 +410,44 @@ class Parser:
             ctes,
             locking,
         )
+
+    def _normalize_auto_rownum(
+        self,
+        where: ast.Expr | None,
+        limit: ast.Expr | None,
+        offset: ast.Expr | None,
+    ) -> tuple[ast.Expr | None, ast.Expr | None]:
+        """Rewrite Oracle-style ROWNUM limits used by the Auto dialect."""
+
+        if self.dialect.name != "auto" or where is None or offset is not None:
+            return where, limit
+        terms: list[ast.Expr] = []
+
+        def collect(node: ast.Expr) -> None:
+            if isinstance(node, ast.BinaryOp) and node.op == "AND":
+                collect(node.left)
+                collect(node.right)
+            else:
+                terms.append(node)
+
+        collect(where)
+        if any(_contains_token(term, "OR") for term in terms):
+            return where, limit
+        rownum_terms: list[tuple[int, ast.Expr]] = []
+        for index, term in enumerate(terms):
+            comparison = _rownum_comparison(term)
+            if comparison is not None:
+                rownum_terms.append((index, comparison))
+            elif _contains_token(term, "ROWNUM"):
+                return where, limit
+        if len(rownum_terms) != 1:
+            return where, limit
+        index, rownum_limit = rownum_terms[0]
+        remaining = [term for pos, term in enumerate(terms) if pos != index]
+        rebuilt: ast.Expr | None = None
+        for term in remaining:
+            rebuilt = term if rebuilt is None else ast.BinaryOp("AND", rebuilt, term)
+        return rebuilt, _tighten_row_limit(limit, rownum_limit)
 
     def parse_ctes_if_present(self) -> tuple[ast.Cte, ...]:
         """Parse an optional WITH prefix."""
@@ -381,7 +490,7 @@ class Parser:
             self.peek().kind in (TokenKind.IDENTIFIER, TokenKind.KEYWORD)
             and self.peek().text.upper() == "SQL_CALC_FOUND_ROWS"
         ):
-            if self.dialect.name not in {"mysql", "mariadb"}:
+            if self.dialect.name not in {"mysql", "mariadb", "auto"}:
                 raise self.error(
                     "SQL_CALC_FOUND_ROWS is not supported by this dialect"
                 )
@@ -515,6 +624,12 @@ class Parser:
         offset = None
         if self.match_keyword("ROWS"):
             limit = self.parse_row_limit()
+            if self.match_keyword("TO"):
+                end = self.parse_row_limit()
+                offset = ast.BinaryOp(
+                    "-", limit, ast.Literal(1)
+                )
+                limit = ast.BinaryOp("-", end, offset)
         elif self.peek().is_keyword("LIMIT") and not self.dialect.supports_limit:
             raise self.error("LIMIT is not supported by this dialect")
         elif self.match_keyword("LIMIT"):
@@ -581,21 +696,32 @@ class Parser:
 
         self.match_word("LATERAL")
         token = self.peek()
-        if (
-            token.kind in (TokenKind.IDENTIFIER, TokenKind.KEYWORD)
-            and self.peek(1).kind is TokenKind.LPAREN
-            and token.text.upper()
-            in {
-                "OPENJSON",
-                "JSON_TABLE",
-                "STRING_SPLIT",
-                "JSON_EACH",
-                "JSONB_EACH",
-                "JSON_TREE",
-                "JSONB_TREE",
-            }
-        ):
-            return self.parse_pivot_wrapper(self.parse_table_function_source())
+        if token.kind in (TokenKind.IDENTIFIER, TokenKind.KEYWORD):
+            function_token = token
+            lparen_offset = 1
+            if (
+                self.peek(1).kind is TokenKind.DOT
+                and self.peek(2).kind in (TokenKind.IDENTIFIER, TokenKind.KEYWORD)
+                and self.peek(3).kind is TokenKind.LPAREN
+            ):
+                function_token = self.peek(2)
+                lparen_offset = 3
+            if (
+                function_token.text.upper()
+                in {
+                    "OPENJSON",
+                    "JSON_TABLE",
+                    "STRING_SPLIT",
+                    "JSON_EACH",
+                    "JSONB_EACH",
+                    "JSON_TREE",
+                    "JSONB_TREE",
+                }
+                and self.peek(lparen_offset).kind is TokenKind.LPAREN
+            ):
+                return self.parse_pivot_wrapper(
+                    self.parse_table_function_source()
+                )
         if token.kind is TokenKind.LPAREN and (
             self.peek(1).is_keyword("SELECT") or self.peek(1).is_keyword("WITH")
         ):
@@ -613,10 +739,64 @@ class Parser:
         partitions: tuple[str, ...] = ()
         if self.match_keyword("PARTITION"):
             partitions = tuple(self.parse_column_list())
+        index_hints: list[str] = []
+        while True:
+            hint = None
+            if self.match_word("USE"):
+                hint = "USE"
+            elif self.match_word("FORCE"):
+                hint = "FORCE"
+            elif self.match_word("IGNORE"):
+                hint = "IGNORE"
+            if hint is None:
+                break
+            if self.dialect.name not in {"mysql", "mariadb"}:
+                raise self.error(
+                    "Index hints are not supported by this dialect"
+                )
+            if not (self.match_word("INDEX") or self.match_word("KEY")):
+                raise self.error("Expected INDEX or KEY after index hint")
+            if self.match_word("FOR"):
+                self.match_word("JOIN") or self.match_word("ORDER") or self.match_word(
+                    "GROUP"
+                )
+                self.match_word("BY")
+            if self.peek().kind is TokenKind.LPAREN:
+                for index_name in self.parse_column_list():
+                    index_hints.append(f"{hint}:{index_name}")
+            else:
+                break
+        self.parse_sqlserver_table_hints()
         alias = self.parse_optional_table_alias()
+        self.parse_sqlserver_table_hints(allow_bare=alias is not None)
         return self.parse_pivot_wrapper(
-            ast.TableSource(name=name, schema=schema, alias=alias, partitions=partitions)
+            ast.TableSource(
+                name=name,
+                schema=schema,
+                alias=alias,
+                partitions=partitions,
+                index_hints=tuple(index_hints),
+            )
         )
+
+    def parse_sqlserver_table_hints(self, allow_bare: bool = False) -> None:
+        """Consume and ignore SQL Server ``WITH (...)`` table hints."""
+
+        if self.dialect.name not in {"sqlserver", "sqlazure"}:
+            return
+        if not self.match_word("WITH"):
+            if not allow_bare or self.peek().kind is not TokenKind.LPAREN:
+                return
+        self.expect_symbol(TokenKind.LPAREN)
+        depth = 1
+        while depth > 0:
+            token = self.advance()
+            if token.kind is TokenKind.EOF:
+                raise self.error("Unterminated table hint list")
+            if token.kind is TokenKind.LPAREN:
+                depth += 1
+            elif token.kind is TokenKind.RPAREN:
+                depth -= 1
 
     def parse_optional_table_alias(self) -> str | None:
         """Parse an optional table alias without consuming a following keyword."""
@@ -645,6 +825,8 @@ class Parser:
             "FOR",
             "PIVOT",
             "UNPIVOT",
+            "OPTION",
+            "LOCK",
         }:
             self.advance()
             return str(token.value)
@@ -733,10 +915,114 @@ class Parser:
             tuple(aggregate_aliases),
         )
 
+    def parse_json_table_columns(
+        self,
+    ) -> tuple[list[ast.TableFunctionColumn], list[ast.JsonTableNested]]:
+        """Parse JSON_TABLE COLUMNS entries, including NESTED PATH branches."""
+
+        columns: list[ast.TableFunctionColumn] = []
+        nested: list[ast.JsonTableNested] = []
+        while not self.match_symbol(TokenKind.RPAREN):
+            if self.match_word("NESTED"):
+                self.match_keyword("PATH")
+                path_token = self.peek()
+                self.advance()
+                self.expect_keyword("COLUMNS")
+                self.expect_symbol(TokenKind.LPAREN)
+                nested_columns, _ = self.parse_json_table_columns()
+                nested.append(
+                    ast.JsonTableNested(
+                        str(path_token.value),
+                        tuple(nested_columns),
+                    )
+                )
+            else:
+                columns.append(self.parse_json_table_column())
+            if not self.match_symbol(TokenKind.COMMA):
+                self.expect_symbol(TokenKind.RPAREN)
+                break
+        return columns, nested
+
+    def parse_json_table_column(self) -> ast.TableFunctionColumn:
+        """Parse one JSON_TABLE column, ordinality or EXISTS PATH entry."""
+
+        column_name = self.expect_identifier("column")
+        if self.match_word("FOR"):
+            self.expect_identifier("ORDINALITY")
+            return ast.TableFunctionColumn(
+                column_name,
+                "BIGINT",
+                ordinality=True,
+            )
+        type_name, raw_args = self.parse_type()
+        path = None
+        exists = False
+        if self.match_word("EXISTS"):
+            self.expect_keyword("PATH")
+            path = str(self.peek().value)
+            self.advance()
+            exists = True
+        elif self.match_keyword("PATH"):
+            path = str(self.peek().value)
+            self.advance()
+        default = None
+        default_error = None
+        default_on_error = False
+        error_on_empty = False
+        error_on_error = False
+        while True:
+            if self.match_keyword("DEFAULT"):
+                expression = self.parse_expression()
+                value = (
+                    expression.value
+                    if isinstance(expression, ast.Literal)
+                    else None
+                )
+                if self.match_keyword("ON"):
+                    if self.match_word("ERROR"):
+                        default_error = value
+                        default_on_error = True
+                    else:
+                        self.match_word("EMPTY")
+                        default = value
+                else:
+                    default = value
+                continue
+            if self.match_word("ERROR"):
+                self.expect_keyword("ON")
+                if self.match_word("ERROR"):
+                    error_on_error = True
+                else:
+                    self.match_word("EMPTY")
+                    error_on_empty = True
+                continue
+            if self.match_word("NULL"):
+                self.expect_keyword("ON")
+                self.match_word("EMPTY")
+                self.match_word("ERROR")
+                continue
+            break
+        return ast.TableFunctionColumn(
+            column_name,
+            type_name,
+            raw_args,
+            path,
+            exists=exists,
+            default=default,
+            default_error=default_error,
+            default_on_error=default_on_error,
+            error_on_empty=error_on_empty,
+            error_on_error=error_on_error,
+        )
+
     def parse_table_function_source(self) -> ast.TableFunctionSource:
         """Parse OPENJSON, JSON_TABLE and STRING_SPLIT sources."""
 
-        name = self.expect_identifier("table function").upper()
+        first = self.expect_identifier("table function")
+        if self.match_symbol(TokenKind.DOT):
+            name = self.expect_identifier("table function").upper()
+        else:
+            name = first.upper()
         if name == "JSON_TABLE":
             self.dialect.require("json_table", "JSON_TABLE")
         elif name == "OPENJSON":
@@ -744,6 +1030,7 @@ class Parser:
         self.expect_symbol(TokenKind.LPAREN)
         args: list[ast.Expr] = []
         columns: list[ast.TableFunctionColumn] = []
+        nested: list[ast.JsonTableNested] = []
         root_path = None
         if name == "JSON_TABLE":
             args.append(self.parse_expression())
@@ -752,19 +1039,7 @@ class Parser:
             self.advance()
             self.expect_keyword("COLUMNS")
             self.expect_symbol(TokenKind.LPAREN)
-            while not self.match_symbol(TokenKind.RPAREN):
-                column_name = self.expect_identifier("column")
-                type_name, raw_args = self.parse_type()
-                path = None
-                if self.match_keyword("PATH"):
-                    path = str(self.peek().value)
-                    self.advance()
-                columns.append(
-                    ast.TableFunctionColumn(column_name, type_name, raw_args, path)
-                )
-                if not self.match_symbol(TokenKind.COMMA):
-                    self.expect_symbol(TokenKind.RPAREN)
-                    break
+            columns, nested = self.parse_json_table_columns()
             self.expect_symbol(TokenKind.RPAREN)
         else:
             if self.peek().kind is not TokenKind.RPAREN:
@@ -783,8 +1058,19 @@ class Parser:
                     if self.peek().kind is TokenKind.STRING:
                         path = str(self.peek().value)
                         self.advance()
+                    as_json = False
+                    if self.match_keyword("AS"):
+                        if not self.match_word("JSON"):
+                            raise self.error("Expected JSON after AS")
+                        as_json = True
                     columns.append(
-                        ast.TableFunctionColumn(column_name, type_name, raw_args, path)
+                        ast.TableFunctionColumn(
+                            column_name,
+                            type_name,
+                            raw_args,
+                            path,
+                            as_json,
+                        )
                     )
                     if not self.match_symbol(TokenKind.COMMA):
                         self.expect_symbol(TokenKind.RPAREN)
@@ -798,7 +1084,12 @@ class Parser:
                 self.advance()
                 alias = str(token.value)
         return ast.TableFunctionSource(
-            name, tuple(args), alias, tuple(columns), root_path
+            name,
+            tuple(args),
+            alias,
+            tuple(columns),
+            root_path,
+            tuple(nested),
         )
 
     def parse_joins(self) -> list[ast.Join]:
@@ -896,8 +1187,17 @@ class Parser:
         else:
             if self.match_keyword("OR"):
                 conflict_action = self.expect_identifier("conflict action").upper()
-            elif self.match_keyword("IGNORE"):
+        while True:
+            if self.match_keyword("IGNORE") and conflict_action != "REPLACE":
                 conflict_action = "IGNORE"
+            elif self.match_word("LOW_PRIORITY"):
+                pass
+            elif self.match_word("HIGH_PRIORITY"):
+                pass
+            elif self.match_word("DELAYED"):
+                pass
+            else:
+                break
         self.match_keyword("INTO")
         source = self.parse_table_source()
         partition_names: tuple[str, ...] = ()
@@ -926,7 +1226,7 @@ class Parser:
             assignments = self.parse_assignments()
             columns = [name for name, _ in assignments]
             rows.append(tuple(expression for _, expression in assignments))
-        elif self.match_keyword("VALUES"):
+        elif self.match_keyword("VALUES") or self.match_word("VALUE"):
             while True:
                 self.expect_symbol(TokenKind.LPAREN)
                 values = [self.parse_expression()]
@@ -1052,6 +1352,12 @@ class Parser:
         from_source = None
         from_joins: tuple[ast.Join, ...] = ()
         if self.match_keyword("FROM"):
+            if self.dialect.name in {"mysql", "mariadb"}:
+                raise errors.UnsupportedFeatureError(
+                    "SQL nao suportado para dialeto: UPDATE ... FROM ... JOIN",
+                    provider=self.dialect.name,
+                    code=None,
+                )
             from_source = self.parse_table_source()
             from_joins = tuple(self.parse_joins())
         where = None
@@ -1325,10 +1631,15 @@ class Parser:
         self.expect_keyword("CREATE")
         temporary = self.match_keyword("TEMP") or self.match_keyword("TEMPORARY")
         or_replace = False
+        or_alter = False
         if self.match_keyword("OR"):
-            if not (self.match_keyword("REPLACE") or self.match_keyword("ALTER")):
+            if self.match_keyword("REPLACE"):
+                or_replace = True
+            elif self.match_keyword("ALTER"):
+                or_replace = True
+                or_alter = True
+            else:
                 raise self.error("Expected REPLACE or ALTER after OR")
-            or_replace = True
         if self.match_keyword("SCHEMA"):
             if_not_exists = False
             if self.match_keyword("IF"):
@@ -1340,11 +1651,16 @@ class Parser:
         if self.match_keyword("SEQUENCE"):
             return self.parse_create_sequence()
 
+        if self.match_word("GENERATOR"):
+            if self.dialect.name != "firebird":
+                raise self.error("GENERATOR is only supported by Firebird")
+            return ast.CreateSequenceStatement(self.parse_qualified_name())
+
         if self.match_word("PROCEDURE"):
             return self.parse_create_procedure(or_replace)
 
         if self.match_keyword("FUNCTION"):
-            return self.parse_create_function(or_replace)
+            return self.parse_create_function(or_replace, or_alter)
 
         if self.match_keyword("TRIGGER"):
             return self.parse_create_trigger(or_replace)
@@ -1376,6 +1692,9 @@ class Parser:
             self.expect_keyword("ON")
             source = self.parse_object_source()
             columns, expressions = self.parse_index_columns()
+            include_columns: tuple[str, ...] = ()
+            if self.match_word("INCLUDE"):
+                include_columns = tuple(self.parse_column_list())
             return ast.CreateIndexStatement(
                 name,
                 source,
@@ -1383,6 +1702,7 @@ class Parser:
                 unique_index,
                 if_not_exists,
                 tuple(expressions),
+                include_columns,
             )
         if unique_index:
             raise self.error("Expected INDEX after UNIQUE")
@@ -1391,6 +1711,13 @@ class Parser:
             token = self.peek()
             raise self.error(f"Unsupported CREATE target {token.text!r}")
 
+        if or_replace and self.dialect.name in {"sqlserver", "sqlazure"}:
+            raise errors.UnsupportedFeatureError(
+                "CREATE OR REPLACE TABLE is not supported by SQL Server",
+                provider=self.dialect.name,
+                code=None,
+            )
+
         if_not_exists = False
         if self.match_keyword("IF"):
             self.expect_keyword("NOT")
@@ -1398,6 +1725,7 @@ class Parser:
             if_not_exists = True
 
         source = self.parse_object_source()
+        temporary = temporary or source.name.startswith("#")
         if self.match_keyword("AS"):
             select = self.parse_select()
             if not isinstance(select, (ast.SelectStatement, ast.UnionStatement)):
@@ -1433,6 +1761,18 @@ class Parser:
             if not self.match_symbol(TokenKind.COMMA):
                 break
         self.expect_symbol(TokenKind.RPAREN)
+        if self.match_keyword("AS"):
+            select = self.parse_select()
+            if not isinstance(select, (ast.SelectStatement, ast.UnionStatement)):
+                raise self.error("CREATE TABLE AS requires a SELECT query")
+            return ast.CreateTableStatement(
+                source,
+                tuple(columns),
+                tuple(primary_key),
+                if_not_exists,
+                temporary,
+                as_select=select,
+            )
         partition_clause = None
         partition_names: tuple[str, ...] = ()
         partition_kind = None
@@ -1470,9 +1810,10 @@ class Parser:
                     values: tuple[object, ...] = ()
                     if self.match_keyword("LESS"):
                         self.expect_keyword("THAN")
-                        self.expect_symbol(TokenKind.LPAREN)
-                        bound = self.parse_partition_literal()
-                        self.expect_symbol(TokenKind.RPAREN)
+                        if not self.match_word("MAXVALUE"):
+                            self.expect_symbol(TokenKind.LPAREN)
+                            bound = self.parse_partition_literal()
+                            self.expect_symbol(TokenKind.RPAREN)
                     elif self.match_keyword("IN"):
                         self.expect_symbol(TokenKind.LPAREN)
                         collected: list[object] = []
@@ -1774,13 +2115,27 @@ class Parser:
             self.advance()
             args: list[str] = []
             while self.peek().kind is not TokenKind.RPAREN:
-                args.append(self.advance().text)
+                token = self.advance()
+                if token.kind is TokenKind.EOF:
+                    raise self.error("Unterminated type arguments")
+                args.append(token.text)
             self.expect_symbol(TokenKind.RPAREN)
             raw_args = "".join(args)
+            stripped = raw_args.replace(" ", "")
+            if (
+                not stripped
+                or stripped.startswith(",")
+                or stripped.endswith(",")
+                or ",," in stripped
+            ):
+                raise self.error("Invalid type arguments")
         if self.match_symbol(TokenKind.LBRACKET):
             self.expect_symbol(TokenKind.RBRACKET)
             parts[-1] += "[]"
-        return " ".join(parts), raw_args
+        type_name = " ".join(parts)
+        if type_name in {"SIGNED", "UNSIGNED"}:
+            type_name = "BIGINT"
+        return type_name, raw_args
 
     def parse_truncate(self) -> ast.TruncateTableStatement:
         """Parse a TRUNCATE TABLE statement."""
@@ -1795,6 +2150,15 @@ class Parser:
         self.expect_keyword("DROP")
         temporary = self.match_keyword("TEMP") or self.match_keyword("TEMPORARY")
         if self.match_keyword("SEQUENCE"):
+            self.dialect.require("sequence", "DROP SEQUENCE")
+            if_exists = False
+            if self.match_keyword("IF"):
+                self.expect_keyword("EXISTS")
+                if_exists = True
+            return ast.DropSequenceStatement(self.parse_qualified_name(), if_exists)
+        if self.match_word("GENERATOR"):
+            if self.dialect.name != "firebird":
+                raise self.error("GENERATOR is only supported by Firebird")
             if_exists = False
             if self.match_keyword("IF"):
                 self.expect_keyword("EXISTS")
@@ -1857,7 +2221,9 @@ class Parser:
         if self.match_keyword("IF"):
             self.expect_keyword("EXISTS")
             if_exists = True
-        return ast.DropTableStatement(self.parse_table_source(), if_exists, temporary)
+        source = self.parse_table_source()
+        temporary = temporary or source.name.startswith("#")
+        return ast.DropTableStatement(source, if_exists, temporary)
 
     def parse_pragma(self) -> ast.PragmaStatement:
         """Parse a PRAGMA command, including SQLite table_info introspection."""
@@ -1882,6 +2248,17 @@ class Parser:
                 self.advance()
             self.expect_symbol(TokenKind.RPAREN)
         return ast.PragmaStatement(name, value, schema, argument)
+
+    def parse_set(self) -> ast.Statement:
+        """Parse the Firebird ``SET GENERATOR`` alias."""
+
+        self.expect_keyword("SET")
+        if self.dialect.name != "firebird" or not self.match_word("GENERATOR"):
+            raise self.error("SET GENERATOR is only supported by Firebird")
+        name = self.parse_qualified_name()
+        self.expect_keyword("TO")
+        value = self.parse_integer_literal()
+        return ast.AlterSequenceStatement(name, value, None, True)
 
     def parse_transaction(self) -> ast.TransactionStatement:
         """Parse a transaction-control command."""
@@ -1948,9 +2325,13 @@ class Parser:
         left = self.parse_additive()
 
         negated = False
-        if self.peek().kind is TokenKind.KEYWORD and self.peek().text.upper() == "NOT" and self.peek(1).kind is TokenKind.KEYWORD:
+        if (
+            self.peek().kind is TokenKind.KEYWORD
+            and self.peek().text.upper() == "NOT"
+            and self.peek(1).kind in (TokenKind.KEYWORD, TokenKind.IDENTIFIER)
+        ):
             following = self.peek(1).text.upper()
-            if following in {"IN", "LIKE", "BETWEEN"}:
+            if following in {"IN", "LIKE", "ILIKE", "BETWEEN"}:
                 self.advance()
                 negated = True
 
@@ -1971,12 +2352,54 @@ class Parser:
                 items.append(self.parse_expression())
             self.expect_symbol(TokenKind.RPAREN)
             return ast.InList(left, tuple(items), negated)
-        if self.match_keyword("LIKE"):
+        if self.match_word("SOUNDS"):
+            if self.dialect.name not in {"mysql", "mariadb"}:
+                raise self.error(
+                    "SOUNDS LIKE is only supported by MySQL/MariaDB"
+                )
+            self.expect_keyword("LIKE")
+            right = self.parse_additive()
+            return ast.BinaryOp(
+                "=",
+                ast.FunctionCall("SOUNDEX", (left,)),
+                ast.FunctionCall("SOUNDEX", (right,)),
+            )
+        if (
+            self.peek().kind in (TokenKind.KEYWORD, TokenKind.IDENTIFIER)
+            and self.peek().text.upper() in {"LIKE", "ILIKE"}
+        ):
+            like_name = self.advance().text.upper()
+            if like_name == "ILIKE" and self.dialect.name not in {
+                "postgresql",
+                "auto",
+            }:
+                raise self.error("ILIKE is only supported by PostgreSQL")
             pattern = self.parse_additive()
             escape = None
             if self.match_keyword("ESCAPE"):
                 escape = self.parse_additive()
-            return ast.Like(left, pattern, escape, negated)
+            return ast.Like(
+                left,
+                pattern,
+                escape,
+                negated,
+                True if like_name == "ILIKE" else None,
+            )
+        if self.match_word("MEMBER"):
+            if self.dialect.name not in {"mysql", "auto"} or (
+                self.dialect.name == "mysql"
+                and self.dialect.version_tuple < (8, 0)
+            ):
+                raise errors.UnsupportedFeatureError(
+                    "MEMBER OF is not supported in this MySQL version",
+                    provider=self.dialect.name,
+                    code=None,
+                )
+            self.expect_keyword("OF")
+            self.expect_symbol(TokenKind.LPAREN)
+            array = self.parse_expression()
+            self.expect_symbol(TokenKind.RPAREN)
+            return ast.MemberOf(left, array)
         if self.match_keyword("BETWEEN"):
             low = self.parse_additive()
             self.expect_keyword("AND")
@@ -1995,6 +2418,31 @@ class Parser:
 
         operator = self.match_operator("=", "<>", "!=", "<", "<=", ">", ">=", "<=>")
         if operator is not None:
+            quantifier = None
+            if (
+                self.peek().kind in (TokenKind.KEYWORD, TokenKind.IDENTIFIER)
+                and self.peek().text.upper() in {"ANY", "SOME", "ALL"}
+                and self.peek(1).kind is TokenKind.LPAREN
+            ):
+                saved = self.index
+                quantifier = self.advance().text.upper()
+                self.expect_symbol(TokenKind.LPAREN)
+                extra_parentheses = 0
+                while self.peek().kind is TokenKind.LPAREN:
+                    self.advance()
+                    extra_parentheses += 1
+                if self.peek().is_keyword("SELECT") or self.peek().is_keyword("WITH"):
+                    select = self.parse_select()
+                    for _ in range(extra_parentheses):
+                        self.expect_symbol(TokenKind.RPAREN)
+                    self.expect_symbol(TokenKind.RPAREN)
+                    return ast.AnyAllSubquery(
+                        left,
+                        operator,
+                        select,
+                        "ANY" if quantifier == "SOME" else quantifier,
+                    )
+                self.index = saved
             right = self.parse_additive()
             if (
                 isinstance(right, ast.FunctionCall)
@@ -2034,8 +2482,19 @@ class Parser:
         return left
 
     def parse_unary(self) -> ast.Expr:
-        """Parse unary plus and minus."""
+        """Parse unary plus, minus and MySQL BINARY coercion."""
 
+        if (
+            self.dialect.name in {"mysql", "mariadb"}
+            and self.match_word("BINARY")
+        ):
+            return ast.Cast(
+                self.parse_unary(),
+                "BINARY",
+                None,
+                False,
+                "BINARY",
+            )
         operator = self.match_operator("-", "+")
         if operator is not None:
             return ast.UnaryOp(operator, self.parse_unary())
@@ -2070,6 +2529,10 @@ class Parser:
             return ast.Literal(False)
         if token.kind is TokenKind.KEYWORD and token.text.upper() == "DEFAULT":
             self.advance()
+            if self.match_symbol(TokenKind.LPAREN):
+                column = self.expect_identifier("column")
+                self.expect_symbol(TokenKind.RPAREN)
+                return ast.FunctionCall("DEFAULT", (ast.ColumnRef(column),))
             return ast.DefaultValue()
         if (
             token.kind is TokenKind.KEYWORD
@@ -2156,6 +2619,33 @@ class Parser:
             self.expect_symbol(TokenKind.RPAREN)
             return expression
 
+        if (
+            token.kind in (TokenKind.IDENTIFIER, TokenKind.KEYWORD)
+            and str(token.value).upper() == "MATCH"
+            and self.peek(1).kind is TokenKind.LPAREN
+        ):
+            self.advance()
+            self.expect_symbol(TokenKind.LPAREN)
+            columns = [self.parse_expression()]
+            while self.match_symbol(TokenKind.COMMA):
+                columns.append(self.parse_expression())
+            self.expect_symbol(TokenKind.RPAREN)
+            if not self.match_word("AGAINST"):
+                raise self.error("Expected AGAINST after MATCH columns")
+            self.expect_symbol(TokenKind.LPAREN)
+            query = self.parse_additive()
+            boolean_mode = False
+            if self.match_word("IN"):
+                mode = self.expect_identifier("full-text mode").upper()
+                if mode == "BOOLEAN":
+                    boolean_mode = True
+                    self.match_word("MODE")
+                elif mode == "NATURAL":
+                    self.match_word("LANGUAGE")
+                    self.match_word("MODE")
+            self.expect_symbol(TokenKind.RPAREN)
+            return ast.MatchAgainst(tuple(columns), query, boolean_mode)
+
         if token.kind in (TokenKind.IDENTIFIER, TokenKind.KEYWORD):
             name = str(token.value)
             self.advance()
@@ -2164,6 +2654,27 @@ class Parser:
                 parts.append(self.expect_identifier("column name"))
             if self.peek().kind is TokenKind.LPAREN:
                 return self.parse_function(".".join(parts))
+            if (
+                len(parts) == 1
+                and name.upper() == "CURRENT"
+                and self.dialect.name in {"db2", "firebird"}
+                and self.peek().kind in (TokenKind.KEYWORD, TokenKind.IDENTIFIER)
+                and self.peek().text.upper() in {"DATE", "TIME", "TIMESTAMP"}
+            ):
+                kind = self.advance().text.upper()
+                return ast.FunctionCall(f"CURRENT_{kind}")
+            if (
+                len(parts) == 1
+                and name.upper() == "SYSDATE"
+                and self.dialect.name in {"oracle", "auto"}
+            ):
+                return ast.FunctionCall("SYSDATE")
+            if (
+                len(parts) == 1
+                and name.upper() == "CURDATE"
+                and self.dialect.name == "db2"
+            ):
+                return ast.FunctionCall("CURDATE")
             if len(parts) == 1 and name.upper() in {
                 "CURRENT_DATE",
                 "CURRENT_TIME",
@@ -2202,9 +2713,99 @@ class Parser:
         """Parse a function call after its name has been consumed."""
 
         upper_name = name.upper()
+        if upper_name == "JSON_VALUE":
+            self.expect_symbol(TokenKind.LPAREN)
+            value = self.parse_expression()
+            self.expect_symbol(TokenKind.COMMA)
+            path = self.parse_expression()
+            args = [value, path]
+            if self.match_word("RETURNING"):
+                token = self.peek()
+                self.advance()
+                args.append(ast.Literal(str(token.value).upper()))
+            self.expect_symbol(TokenKind.RPAREN)
+            return ast.FunctionCall(upper_name, tuple(args))
+        if upper_name == "GROUP_CONCAT":
+            self.expect_symbol(TokenKind.LPAREN)
+            distinct = self.match_keyword("DISTINCT")
+            if not distinct:
+                self.match_keyword("ALL")
+            args = [self.parse_expression()]
+            while self.match_symbol(TokenKind.COMMA):
+                args.append(self.parse_expression())
+            order_items = self.parse_order_by()
+            separator = None
+            if self.match_word("SEPARATOR"):
+                separator = self.parse_expression()
+            self.expect_symbol(TokenKind.RPAREN)
+            if separator is not None:
+                args.append(separator)
+            return ast.FunctionCall(
+                upper_name,
+                tuple(args),
+                distinct,
+                None,
+                tuple(order_items),
+            )
+        if self.dialect.name == "firebird" and upper_name == "SUBSTRING":
+            self.expect_symbol(TokenKind.LPAREN)
+            value = self.parse_expression()
+            if self.match_symbol(TokenKind.COMMA):
+                start = self.parse_expression()
+                length = self.parse_expression() if self.match_symbol(TokenKind.COMMA) else None
+                self.expect_symbol(TokenKind.RPAREN)
+                args = [value, start] + ([length] if length is not None else [])
+                return ast.FunctionCall(upper_name, tuple(args))
+            self.expect_keyword("FROM")
+            start = self.parse_expression()
+            length = self.parse_expression() if self.match_keyword("FOR") else None
+            self.expect_symbol(TokenKind.RPAREN)
+            args = [value, start] + ([length] if length is not None else [])
+            return ast.FunctionCall(upper_name, tuple(args))
+        if self.dialect.name == "firebird" and upper_name == "OVERLAY":
+            self.expect_symbol(TokenKind.LPAREN)
+            value = self.parse_expression()
+            if not self.match_word("PLACING"):
+                raise self.error("Expected PLACING")
+            replacement = self.parse_expression()
+            self.expect_keyword("FROM")
+            start = self.parse_expression()
+            length = self.parse_expression() if self.match_keyword("FOR") else None
+            self.expect_symbol(TokenKind.RPAREN)
+            args = [value, replacement, start] + (
+                [length] if length is not None else []
+            )
+            return ast.FunctionCall(upper_name, tuple(args))
+        if self.dialect.name in {"firebird", "auto"} and upper_name == "DATEADD":
+            saved = self.index
+            try:
+                self.expect_symbol(TokenKind.LPAREN)
+                amount = self.parse_expression()
+                unit = self.expect_identifier("date unit").upper()
+                self.expect_keyword("TO")
+                target = self.parse_expression()
+                self.expect_symbol(TokenKind.RPAREN)
+                return ast.FunctionCall(
+                    upper_name, (ast.Literal(unit), amount, target)
+                )
+            except ParseError:
+                self.index = saved
+        if (
+            self.dialect.name in {"firebird", "auto"}
+            and upper_name in {"CRYPT_HASH", "HASH"}
+        ):
+            self.expect_symbol(TokenKind.LPAREN)
+            value = self.parse_expression()
+            algorithm = None
+            if self.match_word("USING"):
+                algorithm = self.expect_identifier("hash algorithm").upper()
+            self.expect_symbol(TokenKind.RPAREN)
+            args = [value] + ([ast.Literal(algorithm)] if algorithm else [])
+            return ast.FunctionCall(upper_name, tuple(args))
         if upper_name == "FOUND_ROWS" and self.dialect.name not in {
             "mysql",
             "mariadb",
+            "auto",
             "sqlserver",
             "sqlazure",
         }:
@@ -2214,10 +2815,21 @@ class Parser:
             "mariadb",
             "postgresql",
             "oracle",
+            "db2",
             "sqlserver",
             "sqlazure",
         }:
             raise self.error("ROW_COUNT is not supported by this dialect")
+        if (
+            upper_name in {"GROUPING", "GROUPING_ID"}
+            and self.dialect.name == "mysql"
+            and self.dialect.version_tuple < (8, 0)
+        ):
+            raise errors.UnsupportedFeatureError(
+                f"{upper_name} is not supported in this MySQL version",
+                provider=self.dialect.name,
+                code=None,
+            )
         self.expect_symbol(TokenKind.LPAREN)
         distinct = self.match_keyword("DISTINCT")
         if not distinct:
@@ -2226,12 +2838,17 @@ class Parser:
             self.advance()
             self.expect_symbol(TokenKind.RPAREN)
             filter_expr = self.parse_aggregate_filter()
+            within_order_by = self.parse_within_group()
             if self.match_keyword("OVER"):
                 self.dialect.require("window", "Window functions")
                 spec = self.parse_window_spec()
                 return ast.WindowFunctionCall(name.upper(), (ast.Star(),), spec, distinct)
             return ast.FunctionCall(
-                name.upper(), (ast.Star(),), distinct, filter_expr
+                name.upper(),
+                (ast.Star(),),
+                distinct,
+                filter_expr,
+                within_order_by,
             )
         args: list[ast.Expr] = []
         if self.peek().kind is not TokenKind.RPAREN:
@@ -2240,13 +2857,25 @@ class Parser:
                 args.append(self.parse_expression())
         self.expect_symbol(TokenKind.RPAREN)
         filter_expr = self.parse_aggregate_filter()
+        within_order_by = self.parse_within_group()
         if self.match_keyword("OVER"):
             self.dialect.require("window", "Window functions")
             spec = self.parse_window_spec()
             return ast.WindowFunctionCall(name.upper(), tuple(args), spec, distinct)
         return ast.FunctionCall(
-            name.upper(), tuple(args), distinct, filter_expr
+            name.upper(), tuple(args), distinct, filter_expr, within_order_by
         )
+
+    def parse_within_group(self) -> tuple[ast.OrderByItem, ...]:
+        """Parse an optional WITHIN GROUP (ORDER BY ...) clause."""
+
+        if not self.match_word("WITHIN"):
+            return ()
+        self.expect_keyword("GROUP")
+        self.expect_symbol(TokenKind.LPAREN)
+        order_by = self.parse_order_by()
+        self.expect_symbol(TokenKind.RPAREN)
+        return tuple(order_by)
 
     def parse_aggregate_filter(self) -> ast.Expr | None:
         """Parse an optional aggregate FILTER (WHERE ...) clause."""
@@ -2273,7 +2902,10 @@ class Parser:
                 partition_by.append(self.parse_expression())
         if self.peek().is_keyword("ORDER"):
             order_by.extend(self.parse_order_by())
-        if self.peek().is_keyword("ROWS") or self.peek().is_keyword("RANGE") or self.peek().is_keyword("GROUPS"):
+        if (
+            self.peek().kind in (TokenKind.KEYWORD, TokenKind.IDENTIFIER)
+            and self.peek().text.upper() in {"ROWS", "RANGE", "GROUPS"}
+        ):
             frame_tokens = [self.advance().text]
             depth = 0
             while not (self.peek().kind is TokenKind.RPAREN and depth == 0):
@@ -2320,8 +2952,18 @@ class Parser:
         operand = self.parse_expression()
         self.expect_keyword("AS")
         type_name, raw_args = self.parse_type()
+        is_array = False
+        if self.dialect.name in {"mysql", "mariadb"} and self.match_word("ARRAY"):
+            is_array = True
         self.expect_symbol(TokenKind.RPAREN)
-        return ast.Cast(operand, type_name, raw_args, safe, source)
+        return ast.Cast(
+            operand,
+            type_name,
+            raw_args,
+            safe,
+            source,
+            is_array=is_array,
+        )
 
     def parse_convert(self, safe: bool = False) -> ast.Expr:
         """Parse a CONVERT or TRY_CONVERT expression using the comma-separated form."""
@@ -2329,6 +2971,30 @@ class Parser:
         token = self.advance()
         source = str(token.value).upper()
         self.expect_symbol(TokenKind.LPAREN)
+        if (
+            self.dialect.name == "oracle"
+            and not (
+                self.peek().kind in (TokenKind.KEYWORD, TokenKind.IDENTIFIER)
+                and self.peek().text.upper() in _CONVERT_TYPE_NAMES
+            )
+        ):
+            value = self.parse_expression()
+            self.expect_symbol(TokenKind.COMMA)
+            self.parse_expression()
+            if self.match_symbol(TokenKind.COMMA):
+                self.parse_expression()
+            self.expect_symbol(TokenKind.RPAREN)
+            return value
+        if self.dialect.name in {"mysql", "mariadb"} and source == "CONVERT":
+            saved = self.index
+            try:
+                operand = self.parse_expression()
+                self.expect_symbol(TokenKind.COMMA)
+                type_name, raw_args = self.parse_type()
+                self.expect_symbol(TokenKind.RPAREN)
+                return ast.Cast(operand, type_name, raw_args, safe, source)
+            except ParseError:
+                self.index = saved
         type_name, raw_args = self.parse_type()
         self.expect_symbol(TokenKind.COMMA)
         operand = self.parse_expression()
@@ -2383,6 +3049,23 @@ class Parser:
         self.advance()
         return sign * token.value
 
+    def parse_sequence_ownership(self) -> str:
+        """Parse PostgreSQL ``OWNED BY`` and reject it elsewhere."""
+
+        if self.dialect.name != "postgresql":
+            raise errors.UnsupportedFeatureError(
+                "OWNED BY is not supported by this dialect",
+                provider=self.dialect.name,
+                code=None,
+            )
+        self.match_word("BY")
+        if self.match_word("NONE"):
+            return ""
+        parts = [self.expect_identifier("sequence owner")]
+        while self.match_symbol(TokenKind.DOT):
+            parts.append(self.expect_identifier("sequence owner"))
+        return ".".join(parts)
+
     def parse_create_sequence(self) -> ast.CreateSequenceStatement:
         """Parse a CREATE SEQUENCE statement."""
 
@@ -2413,6 +3096,12 @@ class Parser:
                 if not (self.match_keyword("CYCLE") or self.match_keyword("MINVALUE") or self.match_keyword("MAXVALUE") or self.match_keyword("CACHE")):
                     raise self.error("Expected CYCLE, MINVALUE, MAXVALUE or CACHE after NO")
             elif self.match_word("OWNED"):
+                if self.dialect.name != "postgresql":
+                    raise errors.UnsupportedFeatureError(
+                        "OWNED BY is not supported by this dialect",
+                        provider=self.dialect.name,
+                        code=None,
+                    )
                 self.match_word("BY")
                 if self.match_word("NONE"):
                     owned_by = None
@@ -2511,9 +3200,11 @@ class Parser:
         if self.match_keyword("TRIGGER"):
             return self.parse_create_trigger(True)
         if self.match_keyword("SEQUENCE"):
+            self.dialect.require("sequence", "ALTER SEQUENCE")
             name = self.parse_qualified_name()
             restart = None
             increment = None
+            owned_by = None
             while True:
                 if self.match_keyword("RESTART"):
                     self.match_keyword("WITH")
@@ -2521,11 +3212,36 @@ class Parser:
                 elif self.match_keyword("INCREMENT"):
                     self.match_keyword("BY")
                     increment = self.parse_integer_literal()
+                elif self.match_word("OWNED"):
+                    owned_by = self.parse_sequence_ownership()
                 else:
                     break
-            return ast.AlterSequenceStatement(name, restart, increment)
+            return ast.AlterSequenceStatement(
+                name, restart, increment, owned_by=owned_by
+            )
+        if self.match_word("GENERATOR"):
+            if self.dialect.name != "firebird":
+                raise self.error("GENERATOR is only supported by Firebird")
+            name = self.parse_qualified_name()
+            restart = None
+            increment = None
+            owned_by = None
+            while True:
+                if self.match_keyword("RESTART"):
+                    self.match_keyword("WITH")
+                    restart = self.parse_integer_literal()
+                elif self.match_keyword("INCREMENT"):
+                    self.match_keyword("BY")
+                    increment = self.parse_integer_literal()
+                elif self.match_word("OWNED"):
+                    owned_by = self.parse_sequence_ownership()
+                else:
+                    break
+            return ast.AlterSequenceStatement(
+                name, restart, increment, owned_by=owned_by
+            )
         if self.match_keyword("TABLE"):
-            source = self.parse_table_source()
+            source = self.parse_object_source()
             if self.match_keyword("ADD"):
                 if self.peek().kind is TokenKind.KEYWORD and self.peek().text.upper() in {
                     "PRIMARY",
@@ -2590,6 +3306,20 @@ class Parser:
             return ast.AlterFunctionStatement(name, self.parse_qualified_name())
         raise self.error("Unsupported ALTER target")
 
+    def validate_trailing_defaults(
+        self, parameters: list[ast.FunctionParameterSpec]
+    ) -> None:
+        """Reject a required parameter that follows a defaulted one."""
+
+        seen_default = False
+        for parameter in parameters:
+            if parameter.default is not None:
+                seen_default = True
+            elif seen_default:
+                raise self.error(
+                    "default values must be trailing in the parameter list"
+                )
+
     def parse_create_procedure(
         self, or_replace: bool
     ) -> ast.CreateProcedureStatement:
@@ -2621,7 +3351,7 @@ class Parser:
                             else f"{parsed_type}({raw_args})"
                         )
                     default = None
-                    if self.match_keyword("DEFAULT"):
+                    if self.match_keyword("DEFAULT") or self.match_operator("="):
                         default = self.parse_expression()
                     spec = ast.FunctionParameterSpec(
                         parameter_name, type_name, default
@@ -2633,6 +3363,7 @@ class Parser:
                     if not self.match_symbol(TokenKind.COMMA):
                         break
                 self.expect_symbol(TokenKind.RPAREN)
+        self.validate_trailing_defaults(parameters)
         if self.match_word("RETURNS"):
             if self.peek().kind is TokenKind.LPAREN:
                 self.advance()
@@ -2697,7 +3428,7 @@ class Parser:
             or_replace,
         )
 
-    def parse_create_function(self, or_replace: bool) -> ast.CreateFunctionStatement:
+    def parse_create_function(self, or_replace: bool, or_alter: bool = False) -> ast.CreateFunctionStatement:
         """Parse a CREATE FUNCTION statement with a scalar body."""
 
         name = self.parse_qualified_name()
@@ -2705,18 +3436,25 @@ class Parser:
         if self.match_symbol(TokenKind.LPAREN):
             if not self.match_symbol(TokenKind.RPAREN):
                 while True:
-                    parameter_name = self.expect_identifier("parameter name")
+                    if (
+                        self.peek().kind is TokenKind.PARAMETER
+                        and not isinstance(self.peek().value, int)
+                    ):
+                        parameter_name = str(self.advance().value)
+                    else:
+                        parameter_name = self.expect_identifier("parameter name")
                     type_name = None
                     if self.peek().kind in (TokenKind.IDENTIFIER, TokenKind.KEYWORD) and not self.peek().is_keyword("DEFAULT"):
                         parsed_type, raw_args = self.parse_type()
                         type_name = parsed_type if raw_args is None else f"{parsed_type}({raw_args})"
                     default = None
-                    if self.match_keyword("DEFAULT"):
+                    if self.match_keyword("DEFAULT") or self.match_operator("="):
                         default = self.parse_expression()
                     parameters.append(ast.FunctionParameterSpec(parameter_name, type_name, default))
                     if not self.match_symbol(TokenKind.COMMA):
                         break
                 self.expect_symbol(TokenKind.RPAREN)
+        self.validate_trailing_defaults(parameters)
         returns = None
         if self.match_keyword("RETURNS"):
             if self.peek().kind is TokenKind.KEYWORD and self.peek().text.upper() == "TABLE":
@@ -2751,7 +3489,8 @@ class Parser:
         if body_ast is not None:
             body_sql = ""
         return ast.CreateFunctionStatement(
-            name, tuple(parameters), returns, body_sql, body_ast, or_replace
+            name, tuple(parameters), returns, body_sql, body_ast, or_replace,
+            or_alter=or_alter,
         )
 
 
@@ -2889,8 +3628,9 @@ def positional_parameter_count(sql: str, dialect: Dialect) -> int:
         sql,
         backslash_escapes=dialect.name in {"mysql", "mariadb"},
         double_quote_identifiers=dialect.name not in {"mysql", "mariadb"},
-        bracket_identifiers=dialect.name in {"sqlserver", "sqlazure"},
+        bracket_identifiers=dialect.name in {"sqlserver", "sqlazure", "auto"},
         hash_comments=dialect.name in {"mysql", "mariadb"},
+        hash_identifiers=dialect.name in {"sqlserver", "sqlazure"},
     )
     keys = [
         token.value
@@ -2898,6 +3638,81 @@ def positional_parameter_count(sql: str, dialect: Dialect) -> int:
         if token.kind is TokenKind.PARAMETER and isinstance(token.value, int)
     ]
     return max(keys) + 1 if keys else 0
+
+
+def _expr_contains(node: object, predicate) -> bool:
+    """Walk a frozen AST node and test every nested expression."""
+
+    if predicate(node):
+        return True
+    if not is_dataclass(node):
+        return False
+    for field in fields(node):
+        value = getattr(node, field.name)
+        if isinstance(value, tuple):
+            if any(_expr_contains(item, predicate) for item in value):
+                return True
+        elif is_dataclass(value) and _expr_contains(value, predicate):
+            return True
+    return False
+
+
+def _contains_token(node: object, token: str) -> bool:
+    """Detect an OR operator or a ROWNUM reference inside an expression."""
+
+    if token == "OR":
+        return _expr_contains(
+            node,
+            lambda item: isinstance(item, ast.BinaryOp) and item.op == "OR",
+        )
+    if token == "ROWNUM":
+        return _expr_contains(
+            node,
+            lambda item: isinstance(item, ast.ColumnRef)
+            and item.name.upper() == "ROWNUM",
+        )
+    return False
+
+
+def _rownum_comparison(node: ast.Expr) -> ast.Expr | None:
+    """Extract the row limit from a ``ROWNUM <= n`` comparison."""
+
+    if not (
+        isinstance(node, ast.BinaryOp)
+        and node.op in {"<=", "<"}
+        and isinstance(node.left, ast.ColumnRef)
+        and node.left.qualifier is None
+        and node.left.name.upper() == "ROWNUM"
+    ):
+        return None
+    if node.op == "<":
+        if (
+            isinstance(node.right, ast.Literal)
+            and isinstance(node.right.value, int)
+            and not isinstance(node.right.value, bool)
+        ):
+            return ast.Literal(max(0, node.right.value - 1))
+        return ast.BinaryOp("-", node.right, ast.Literal(1))
+    return node.right
+
+
+def _tighten_row_limit(
+    limit: ast.Expr | None, rownum_limit: ast.Expr
+) -> ast.Expr:
+    """Combine TOP/FIRST and ROWNUM limits using the smaller value."""
+
+    if limit is None:
+        return rownum_limit
+    if (
+        isinstance(limit, ast.Literal)
+        and isinstance(rownum_limit, ast.Literal)
+        and isinstance(limit.value, int)
+        and isinstance(rownum_limit.value, int)
+        and not isinstance(limit.value, bool)
+        and not isinstance(rownum_limit.value, bool)
+    ):
+        return ast.Literal(min(limit.value, rownum_limit.value))
+    return ast.FunctionCall("LEAST", (limit, rownum_limit))
 
 
 __all__ = ["ParseError", "Parser", "parse", "positional_parameter_count", "split_statements"]

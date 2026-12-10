@@ -78,6 +78,16 @@ class Like:
     pattern: "Expr"
     escape: "Expr | None" = None
     negated: bool = False
+    case_insensitive: bool | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class MatchAgainst:
+    """Score full-text columns against a MySQL MATCH ... AGAINST query."""
+
+    columns: tuple["Expr", ...]
+    query: "Expr"
+    boolean_mode: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -98,6 +108,7 @@ class FunctionCall:
     args: tuple["Expr", ...] = ()
     distinct: bool = False
     filter: "Expr | None" = None
+    within_order_by: tuple["OrderByItem", ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -118,6 +129,7 @@ class Cast:
     raw_args: str | None = None
     safe: bool = False
     source: str = "CAST"
+    is_array: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -179,6 +191,24 @@ class InSubquery:
 
 
 @dataclass(frozen=True, slots=True)
+class AnyAllSubquery:
+    """Compare a value against a quantified subquery."""
+
+    operand: "Expr"
+    operator: str
+    select: object
+    quantifier: str = "ANY"
+
+
+@dataclass(frozen=True, slots=True)
+class MemberOf:
+    """Test whether a value belongs to a JSON array."""
+
+    operand: "Expr"
+    array: "Expr"
+
+
+@dataclass(frozen=True, slots=True)
 class WindowSpec:
     """Describe PARTITION BY and ORDER BY of a window function."""
 
@@ -206,6 +236,7 @@ Expr = (
     | IsNull
     | InList
     | Like
+    | MatchAgainst
     | Between
     | FunctionCall
     | Case
@@ -233,6 +264,7 @@ class TableSource:
     schema: str | None = None
     alias: str | None = None
     partitions: tuple[str, ...] = ()
+    index_hints: tuple[str, ...] = ()
 
     @property
     def effective_name(self) -> str:
@@ -259,6 +291,22 @@ class TableFunctionColumn:
     type_name: str
     raw_args: str | None = None
     path: str | None = None
+    as_json: bool = False
+    ordinality: bool = False
+    exists: bool = False
+    default: object = None
+    default_error: object = None
+    default_on_error: bool = False
+    error_on_empty: bool = False
+    error_on_error: bool = False
+
+
+@dataclass(frozen=True, slots=True)
+class JsonTableNested:
+    """Describe one NESTED PATH branch of JSON_TABLE."""
+
+    path: str
+    columns: tuple[TableFunctionColumn, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -270,6 +318,7 @@ class TableFunctionSource:
     alias: str | None = None
     columns: tuple[TableFunctionColumn, ...] = ()
     root_path: str | None = None
+    nested: tuple[JsonTableNested, ...] = ()
 
     @property
     def effective_name(self) -> str:
@@ -522,6 +571,7 @@ class CreateFunctionStatement:
     body_ast: Expr | None = None
     or_replace: bool = False
     if_not_exists: bool = False
+    or_alter: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -722,6 +772,7 @@ class CreateIndexStatement:
     unique: bool = False
     if_not_exists: bool = False
     expressions: tuple[Expr, ...] = ()
+    include_columns: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -748,6 +799,8 @@ class AlterSequenceStatement:
     name: str
     restart: int | None = None
     increment: int | None = None
+    set_current: bool = False
+    owned_by: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -896,6 +949,7 @@ __all__ = [
     "IsNull",
     "Join",
     "Like",
+    "MatchAgainst",
     "Literal",
     "MergeClause",
     "MergeStatement",

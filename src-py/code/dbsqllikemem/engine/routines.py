@@ -37,6 +37,7 @@ class ProcedureParameter:
 
     name: str
     value_type: type = str
+    default: object = None
 
     def __post_init__(self) -> None:
         argument_name(self.name)
@@ -87,7 +88,7 @@ class ProcedureResult:
     rows: tuple[tuple, ...] = ()
     parameters: tuple | None = None
     return_value: object = None
-    rowcount: int = -1
+    rowcount: int = 0
     has_result_set: bool = False
 
 
@@ -208,10 +209,31 @@ def execute_definition(
     parameters: Iterable[object] | Mapping[str, object],
     *,
     provider: str = "generic",
+    dialect: object | None = None,
 ) -> ProcedureResult:
     """Validate a procedure signature and return the mock output defaults."""
 
     arguments = bind_arguments(definition, parameters)
+    supports_guid = getattr(dialect, "supports_guid_input_output", True)
+    supports_datetimeoffset = getattr(
+        dialect, "supports_datetimeoffset_input_output", True
+    )
+    for argument in arguments:
+        if argument.direction is ParameterDirection.INPUT:
+            continue
+        if isinstance(argument.value, UUID) and not supports_guid:
+            raise ValueError(
+                f"{provider} does not support Guid input-output parameters."
+            )
+        if (
+            isinstance(argument.value, datetime)
+            and argument.value.tzinfo is not None
+            and not supports_datetimeoffset
+        ):
+            raise ValueError(
+                f"{provider} does not support DateTimeOffset "
+                "input-output parameters."
+            )
     positions = {
         argument_name(argument.name): index
         for index, argument in enumerate(arguments)
@@ -249,8 +271,21 @@ def execute_definition(
                 1414,
                 provider=provider,
             )
-        if argument.direction is ParameterDirection.OUTPUT or (
-            provider == "sqlite" and argument.direction == ParameterDirection.INPUT
+        if (
+            expected.value_type is UUID
+            and not supports_guid
+            and argument.direction in _OUTPUT_DIRECTIONS
+        ):
+            raise ValueError(
+                f"{provider} does not support Guid input-output parameters."
+            )
+        if (
+            argument.direction is ParameterDirection.OUTPUT
+            or (
+                argument.direction is ParameterDirection.INPUT_OUTPUT
+                and argument.value is None
+            )
+            or (provider == "sqlite" and argument.direction is ParameterDirection.INPUT)
         ):
             defaults.setdefault(position, _OUTPUT_DEFAULTS.get(expected.value_type, ""))
 
@@ -261,23 +296,15 @@ def execute_definition(
     return_value: object = None
     if definition.return_param is not None:
         position = positions.get(argument_name(definition.return_param.name))
-        if position is None:
-            raise ProcedureError(
-                f"Missing RETURN parameter {definition.return_param.name!r}",
-                1318,
-                provider=provider,
-            )
-        argument = arguments[position]
-        if argument.direction is not ParameterDirection.RETURN_VALUE:
-            raise ProcedureError(
-                f"RETURN parameter {definition.return_param.name!r} must be ReturnValue",
-                1414,
-                provider=provider,
-            )
-        return_value = argument.value
-        if return_value is None:
-            return_value = _OUTPUT_DEFAULTS.get(definition.return_param.value_type, 0)
-            values[position] = return_value
+        if position is not None:
+            argument = arguments[position]
+            if argument.direction is ParameterDirection.RETURN_VALUE:
+                return_value = argument.value
+                if return_value is None:
+                    return_value = _OUTPUT_DEFAULTS.get(
+                        definition.return_param.value_type, 0
+                    )
+                    values[position] = return_value
 
     return ProcedureResult(parameters=tuple(values), return_value=return_value)
 
